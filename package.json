@@ -21,6 +21,7 @@
   "files": [
     "src",
     "public",
+    "docs",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
