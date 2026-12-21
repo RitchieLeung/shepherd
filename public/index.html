@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#ffffff" />
+    <title>Shepherd 牧羊人</title>
+    <link rel="icon" href="logo.svg" />
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <aside id="sidebar">
+      <a href="./" class="brand"><img src="logo.svg" alt="">Shepherd</a>
+      <nav aria-label="工作台"></nav>
+      <div class="sidehead"><span>我的 Agent</span><span id="agentCount"></span></div>
+      <div class="sideagents" role="region" aria-label="我的 Agent"></div>
+      <div class="sidefoot"></div>
+    </aside>
+    <div id="shell">
+      <header id="header"></header>
+      <main id="main" tabindex="-1">
+        <div id="content"><div class="loading">正在载入工作台…</div></div>
+        <section id="sessionPage" aria-labelledby="sessionTitle" hidden></section>
+      </main>
+      <nav id="bottom" aria-label="手机导航"></nav>
+    </div>
+    <div id="sessionMenu" role="menu" aria-label="会话操作" hidden></div>
+    <dialog id="dialog" aria-labelledby="modalTitle"></dialog>
+    <div id="offline" role="alert" hidden></div>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

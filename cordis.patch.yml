@@ -1,0 +1,3 @@
+- insert:
+    - id: shepherd
+      name: dsh-plugin-shepherd

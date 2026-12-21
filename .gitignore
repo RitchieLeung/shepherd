@@ -1,0 +1,13 @@
+node_modules
+.data/
+*.sqlite*
+.env*
+*.log
+.DS_Store
+*.tgz
+*.zip
+*.pem
+*.key
+*.sock
+playwright-report/
+test-results/

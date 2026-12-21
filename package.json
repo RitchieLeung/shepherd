@@ -1,0 +1,53 @@
+{
+  "name": "dsh-plugin-shepherd",
+  "version": "0.6.24",
+  "description": "Shepherd 牧羊人 · 在桌面和手机上管理 Codex、Antigravity 和 Claude Code 会话与待办",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RitchieLeung/shepherd.git"
+  },
+  "homepage": "https://github.com/RitchieLeung/shepherd#readme",
+  "bugs": "https://github.com/RitchieLeung/shepherd/issues",
+  "private": true,
+  "type": "module",
+  "main": "./src/plugin.js",
+  "exports": {
+    ".": "./src/plugin.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./client": "./src/client.js"
+  },
+  "files": [
+    "src",
+    "public",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "listedByDefault": false
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js",
+    "test:browser": "node test/browser.js && node test/session-browser.js && node test/dashboard-browser.js && node test/manage-browser.js",
+    "test:host": "node test/host.js",
+    "capture": "node src/capture.js",
+    "test:herdr": "node test/herdr-live.js",
+    "start:herdr": "SHEPHERD_HERDR_CORE_SOCKET=\"${SHEPHERD_HERDR_CORE_SOCKET:-$HOME/.local/state/herdr-core/default/default.sock}\" node src/server.js"
+  },
+  "devDependencies": {
+    "playwright": "1.65.0"
+  }
+}

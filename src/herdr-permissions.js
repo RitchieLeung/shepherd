@@ -1,0 +1,192 @@
+import { setTimeout as delay } from 'node:timers/promises'
+import { check, InputError } from './board.js'
+import {
+  emptyAgyComposer,
+  emptyClaudeComposer,
+  emptyComposer,
+  matchesComposer,
+  withViewer,
+} from './herdr-media.js'
+
+const changed = '权限菜单已变化，请重新核对'
+const unknown = '未能确认权限状态，请在 Herdr 核对后再操作'
+const options = new Map([
+  ['Read Only', 'Read workspace files, with approval required for edits or internet access'],
+  [
+    'Ask for approval',
+    'Read and edit workspace files and run commands, with approval required for internet access or edits outside the workspace',
+  ],
+  ['Approve for me', 'Only ask for actions detected as potentially unsafe'],
+  [
+    'Full Access',
+    'Use with caution: Codex can edit files outside this workspace and access the internet without approval',
+  ],
+])
+
+export function permissionMode(screen, row) {
+  if (row.agent === 'Antigravity' && emptyAgyComposer(screen, row.cols)) {
+    const lines = screen.trimEnd().split('\n')
+    const mode = lines.at(-2).split('│')[0].split('|').at(-1).trim()
+    if (mode === 'Auto') return 'auto'
+    if (mode === 'Plan') return 'plan'
+    if (mode === 'Accept Edits') return 'edits'
+    const input = lines.at(-4)
+    if (input.startsWith('> Auto mode:')) return 'auto'
+    if (input.startsWith('> Plan mode:')) return 'plan'
+    if (input.startsWith('> Accept-edits mode:')) return 'edits'
+    if (input.trim() === '>' && !/bypass|danger|yolo/i.test(mode)) return 'manual'
+  }
+  if (row.agent === 'Claude Code' && emptyClaudeComposer(screen, row.cols)) {
+    const status = screen
+      .trimEnd()
+      .split('\n')
+      .at(-1)
+      .trim()
+      .replace(/ · ← for agents$/, '')
+    if (status === '⏵⏵ auto mode on (shift+tab to cycle)') return 'auto'
+    if (status === '⏸ plan mode on (shift+tab to cycle)') return 'plan'
+    if (status === '⏵⏵ accept edits on (shift+tab to cycle)') return 'edits'
+    if (status === '⏸ manual mode on' || status === '? for shortcuts') return 'manual'
+  }
+}
+
+// Read a complete native menu, including the option descriptions. This excludes
+// command approvals, settings editors, arbitrary names and truncated choices.
+export function parsePermissions(screen, row) {
+  if (row.agent !== 'Codex') return
+  const lines = screen
+    .trimEnd()
+    .split('\n')
+    .slice(-32)
+    .filter((l) => l.trim())
+  const start = lines.findLastIndex((l) => l.trim() === 'Update Model Permissions')
+  if (start < 0 || lines.at(-1).trim() !== 'enter select · esc back') return
+  const items = []
+  let selected = -1
+  for (const line of lines.slice(start + 1, -1)) {
+    const match = line.match(/^\s*(›?)\s+(\d+)\. (.+?)( \(current\))? {2,}(\S.*)$/)
+    if (!match) {
+      if (!items.length || !/^ {4,}\S/.test(line)) return
+      items.at(-1).detail += ' ' + line.trim()
+      continue
+    }
+    const [, focus, n, name, current, detail] = match
+    if (!options.has(name) || Number(n) !== items.length + 1 || items.some((item) => item.name === name))
+      return
+    if (focus) {
+      if (selected !== -1) return
+      selected = items.length
+    }
+    items.push({ name, current: !!current, detail: detail.trim() })
+  }
+  if (
+    selected < 0 ||
+    items.length < 2 ||
+    items.filter((i) => i.current).length !== 1 ||
+    items.some((i) => options.get(i.name) !== i.detail)
+  )
+    return
+  return { kind: 'permissions', selected, items: items.map(({ name, current }) => ({ name, current })) }
+}
+export function permissionHint(screen) {
+  const lines = screen
+    .trimEnd()
+    .split('\n')
+    .filter((l) => l.trim())
+  const i = lines.findLastIndex((l) => l.trim() === '› /permissions')
+  return (
+    i > 0 &&
+    /^› \/permissions +choose what Codex is allowed to do$/.test(lines[i - 1].trim()) &&
+    matchesComposer(screen, screen, '/permissions')
+  )
+}
+export function fullAccessDialog(screen) {
+  const lines = screen
+    .trimEnd()
+    .split('\n')
+    .slice(-18)
+    .filter((l) => l.trim())
+  return (
+    lines.some((l) => l.includes('Enable full access?')) &&
+    lines.some((l) => l.includes('without your approval.')) &&
+    /^\s*› 1\. Yes, continue anyway +Apply full access for this session\s*$/.test(lines.at(-3)) &&
+    /^\s+2\. Cancel +Go back without enabling full access\s*$/.test(lines.at(-2)) &&
+    lines.at(-1)?.trim() === 'enter select · esc back'
+  )
+}
+
+export async function controlPermissions({ path, signal, row, verify, current, choice, confirmed }) {
+  return withViewer(path, signal, row, verify, async (write) => {
+    const initial = await current(true)
+    async function waitFor(match) {
+      for (let i = 0; i < 20; i++) {
+        await delay(130, undefined, { signal })
+        const screen = await current(false)
+        if (match(screen)) return screen
+      }
+      throw new InputError(unknown, 409)
+    }
+    if (row.agent !== 'Codex') {
+      const mode = permissionMode(initial, row)
+      check(mode && choice === 'nextMode', changed, 409)
+      // One explicit user gesture sends exactly one Shift+Tab. The cycle is
+      // configured by the target CLI. Never walk through elevated modes.
+      write('\x1b[Z')
+      await waitFor((s) => {
+        const next = permissionMode(s, row)
+        return next && next !== mode
+      })
+      return
+    }
+    const parse = (s) => parsePermissions(s, row)
+    const open = async (screen) => {
+      check(emptyComposer(screen), changed, 409)
+      write('\x1b[200~/permissions\x1b[201~')
+      await waitFor((s) => permissionHint(s) && matchesComposer(screen, s, '/permissions'))
+      write('\r')
+      return parse(await waitFor(parse))
+    }
+    const close = async () => {
+      write('\x1b')
+      await waitFor(emptyComposer)
+    }
+    if (choice === 'open') {
+      await open(initial)
+      return
+    }
+    const before = parse(initial)
+    check(before, changed, 409)
+    if (choice === 'cancel') return close()
+    const index = before.items.findIndex((i) => i.name === choice)
+    check(index >= 0 && confirmed === true, '请确认要变更的权限', 409)
+    if (before.items[index].current) return close()
+    const distance = index - before.selected
+    if (distance) {
+      write((distance > 0 ? '\x1b[B' : '\x1b[A').repeat(Math.abs(distance)))
+      await waitFor((s) => {
+        const now = parse(s)
+        check(now && JSON.stringify(now.items) === JSON.stringify(before.items), changed, 409)
+        return now.selected === index
+      })
+    }
+    write('\r')
+    if (choice === 'Full Access') {
+      // A newly opened, session-scoped confirmation is the only additional
+      // Enter allowed here. The operator already confirmed it in the browser.
+      const confirmation = await waitFor((s) => fullAccessDialog(s) || emptyComposer(s))
+      if (fullAccessDialog(confirmation)) {
+        check(fullAccessDialog(await current(false)), changed, 409)
+        write('\r')
+      }
+    }
+    const done = await waitFor(emptyComposer)
+    // The first receipt says "selection requested". Reopen to check the actual mode.
+    const updated = await open(done)
+    await close()
+    check(
+      updated.items.some((i) => i.current && i.name === choice),
+      unknown,
+      409,
+    )
+  })
+}
