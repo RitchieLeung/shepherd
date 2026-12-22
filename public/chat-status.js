@@ -1,5 +1,19 @@
 import { effortReceipt } from './commands.js'
 
+// AGY replaces the whole editor with this survey. Only match the native
+// bottom widget, never the same words quoted in an ordinary reply.
+export function agySurvey(lines) {
+  if (
+    lines.at(-5) !== " How's the CLI experience so far? Help us improve:" ||
+    !/^ \[1\] Good +\[2\] Fine +\[3\] Bad +\[0\] Skip$/.test(lines.at(-4)) ||
+    lines.at(-3) !== '' ||
+    !/^\uee9c \S.* [│|] Idle$/.test(lines.at(-2)) ||
+    !/^Context [█░▓▒▏▎▍▌▋▊▉]+ (?:100|[1-9]?\d)%(?: [│|] Usage .+)?$/.test(lines.at(-1))
+  )
+    return
+  return { start: lines.length - 5, footer: lines.at(-2) }
+}
+
 // Accept only complete CLI rows. A phrase in a question, tool output or a
 // longer answer must never be stripped from the transcript comparison.
 const duration = /(?:\d+h\s+)?(?:\d+m\s+)?\d+s|(?:\d+h\s+)?\d+m|\d+h/

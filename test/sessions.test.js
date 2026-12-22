@@ -8,11 +8,15 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Board } from '../src/board.js'
 import { connectHerdr } from '../src/herdr.js'
 import { handler } from '../src/http.js'
+import { ask, multiple, review } from './claude-question.js'
+import { toolPrompt, survey } from './agy-prompt.js'
+import { screenMessages } from '../public/chat.js'
+import { pending as waiting, liveQuestion, blocking } from './codex-question.js'
 
 const rule = '─'.repeat(100)
 const agyScreen = (body = '>', footer = 'Context ██░░░░░░░░ 20% │ Usage █████████░ 90% (↻ 2h 20m)') =>
   ['回答正文', rule, body, rule, '\uee9c 1 good app | model │ work │ main', footer].join('\n')
-async function setup(t, enabled = true, context = false) {
+async function setup(t, enabled = true, context = false, claude = false) {
   const dir = mkdtempSync('/tmp/sheph-api-')
   const core = dir + '/core.sock'
   const local = {
@@ -24,8 +28,8 @@ async function setup(t, enabled = true, context = false) {
     state: 'live',
     turn: 6,
     status_ms: 300,
-    foreground: { pid: 45, name: 'agy' },
-    status: { state: 'idle', app: 'antigravity' },
+    foreground: { pid: 45, name: claude ? 'claude' : 'agy' },
+    status: { state: 'idle', app: claude ? 'claude-code' : 'antigravity' },
     reported: true,
   }
   const remote = {
@@ -52,6 +56,28 @@ async function setup(t, enabled = true, context = false) {
       const ok = (result) => c.end(JSON.stringify({ id, jsonrpc: '2.0', result }) + '\n')
       const terminals = [local, remote]
       const term = terminals.find((x) => x.address === params.terminal)
+      if (method === 'hello' && params.framed && fx.viewer) {
+        c.write(JSON.stringify({ id, result: {} }) + '\n')
+        let buffer = Buffer.alloc(0)
+        c.on('data', (chunk) => {
+          buffer = Buffer.concat([buffer, chunk])
+          while (buffer.length >= 9) {
+            const end = 9 + buffer.readUInt32LE(5)
+            if (buffer.length < end) return
+            const value = buffer.subarray(9, end).toString()
+            if (!buffer.readUInt32LE()) {
+              const attach = JSON.parse(value)
+              const terminal = terminals.find((x) => x.address === attach.params.terminal)
+              const data = Buffer.from(JSON.stringify({ id: attach.id, result: { channel: 1, terminal } }))
+              const head = Buffer.alloc(9)
+              head.writeUInt32LE(data.length, 5)
+              c.write(Buffer.concat([head, data]))
+            } else if (!buffer[4]) fx.viewer(value)
+            buffer = buffer.subarray(end)
+          }
+        })
+        return
+      }
       if (method === 'terminal.list') {
         fx.listed = (fx.listed || 0) + 1
         return ok({ terminals: fx.listSnapshot ?? terminals })
@@ -106,7 +132,7 @@ async function setup(t, enabled = true, context = false) {
   const state = async () => (await fetch(base + 'state', { headers: { cookie: 'owner' } })).json()
   const { agents } = await state()
   const id = agents.find((a) => a.name === 'Codex').id
-  const localID = agents.find((a) => a.name === 'Antigravity').id
+  const localID = agents.find((a) => a.name === (claude ? 'Claude Code' : 'Antigravity')).id
   const api = async (url, data, headers = {}) => {
     const r = await fetch(base + url, {
       method: 'POST',
@@ -128,6 +154,98 @@ async function setup(t, enabled = true, context = false) {
   }
   return { fx, screen, action, state, take, id, localID, board, api }
 }
+test('remote Codex questions require a live native cue and cannot be opened from a stale or recalled queue', async (t) => {
+  const { fx, screen, action, state } = await setup(t)
+  Object.assign(fx.remote, { cols: 100, rows: 40 })
+  fx.body = waiting
+  assert.equal((await screen()).interaction, undefined)
+  fx.remote.status.state = 'working'
+  const view = await screen()
+  assert.equal(view.interaction.kind, 'queued')
+  assert.equal(view.canFollowup, true)
+  assert.equal(view.queue, undefined)
+  assert.equal((await screen({ history: true })).interaction, undefined)
+  const open = { choice: 'open', confirmed: true, revision: view.revision }
+  for (const extra of [
+    { confirmed: false },
+    { choice: 0 },
+    { choice: 'back' },
+    { lease: 'fake' },
+    { text: 'x' },
+    { files: [{}] },
+  ])
+    assert.equal((await action('interact', { ...open, ...extra })).code, 409)
+  fx.body = waiting
+    .replace('  ? 1 question', '  ↳ 排队消息')
+    .replace('shift+← to answer', '⇧← edit last queued message')
+  const queued = await screen()
+  assert.equal(queued.interaction, undefined)
+  assert.equal(queued.queue.count, 1)
+  assert.equal((await action('interact', open)).code, 409)
+  fx.body = '• Working (1s • esc to interrupt)\n' + liveQuestion
+  const active = await screen()
+  assert.equal(active.interaction.kind, 'async')
+  assert.equal(active.canFollowup, false)
+  assert.equal(active.ready, false)
+  assert.equal(active.interaction.identity, undefined)
+  assert.equal(active.interaction.selected, undefined)
+  fx.body = fx.body.replace('1s', '8s')
+  assert.equal((await screen()).revision, active.revision)
+  const input = { revision: active.revision, choice: 0, confirmed: true }
+  for (const extra of [
+    { choice: 'open' },
+    { choice: 5 },
+    { choice: 2 },
+    { text: 'test' },
+    { choice: 2, text: '!shell' },
+    { choice: 2, text: 'two\nlines' },
+  ])
+    assert.equal((await action('interact', { ...input, ...extra })).code, 409)
+  fx.body = liveQuestion.replace('本地模拟', '发布版本')
+  assert.equal((await action('interact', input)).code, 409)
+  fx.body = blocking
+  fx.remote.status.state = 'blocked'
+  fx.remote.status.kind = 'approval'
+  assert.equal((await screen()).interaction, undefined)
+  fx.remote.status.kind = 'question'
+  assert.equal((await screen()).interaction.kind, 'blocking')
+  fx.remote.reported = false
+  assert.equal((await screen()).interaction, undefined)
+  assert.doesNotMatch(JSON.stringify(await state()), /需要在哪个环境验证|本地模拟/)
+  assert.deepEqual(fx.sends, [])
+})
+test('only a live, reported AGY block can offer an interaction, signed and distinct from replies or permissions', async (t) => {
+  const { fx, screen, action, localID: session, state } = await setup(t)
+  fx.localBody = toolPrompt()
+  assert.equal((await screen({ session })).interaction, undefined)
+  fx.local.status.state = 'blocked'
+  const s = await screen({ session })
+  assert.equal(s.ready, false)
+  assert.equal(s.interaction.detail, 'issue_tracker/get_status')
+  assert.equal((await screen({ session, history: true })).interaction, undefined)
+  const input = { session, revision: s.revision, choice: 0, confirmed: true }
+  assert.equal((await action('take', input)).code, 409)
+  assert.equal((await action('interact', input, { cookie: '' })).code, 401)
+  for (const bad of [
+    { confirmed: false },
+    { choice: 2 },
+    { choice: '0' },
+    { choice: -1 },
+    { text: 'x' },
+    { delivery: 'queue' },
+    { images: [{}] },
+  ])
+    assert.ok((await action('interact', { ...input, ...bad })).code >= 400)
+  fx.localBody = toolPrompt(1)
+  assert.equal((await action('interact', input)).code, 409)
+  fx.local.reported = false
+  assert.equal((await screen({ session })).interaction, undefined)
+  fx.local.reported = true
+  fx.local.status.state = 'done'
+  assert.equal((await action('interact', input)).code, 409)
+  assert.ok(!JSON.stringify(await state()).includes('issue_tracker'))
+  assert.deepEqual(fx.sends, [])
+})
 test('live screen is owner-only, explicit, bounded and absent from the board and event stream', async (t) => {
   const { fx, screen, state, board } = await setup(t)
   assert.equal(fx.reads.length, 0)
@@ -241,6 +359,50 @@ test('one human reply uses the exact remote address and a guarded send, consumes
   assert.equal(board.agent(id).control, 'auto')
   assert.doesNotMatch(JSON.stringify(board.state()), /只运行检查|正文|private-host/)
 })
+test('a submitted Codex question identifies its exact rows even when later answer bullets remain on screen', async (t) => {
+  const { fx, take, screen, action, board } = await setup(t)
+  const text = '核对这两类文件\n和依赖包的体积'
+  const footer = '\n\n› Ask Codex to do anything\n  gpt-5 default · ~/project'
+  const answer = '\n  开头已滚出屏幕。\n\n• 这是第二段回答。'
+  const pinned = '› 核对这两类文件 和依赖包的体积'
+  fx.body = pinned + answer + footer
+  assert.equal((await screen()).echoedRows, undefined)
+  assert.equal((await action('reply', { ...(await take()), text })).started, true)
+  fx.remote.turn++
+  for (const echo of [
+    pinned,
+    '› 核对这两类文件\n  和依赖包的体积',
+    '› 核对这两类\n  文件\n\n  和依赖包的体积',
+  ]) {
+    fx.body = echo + answer + footer
+    const data = await screen()
+    assert.equal(data.echoedRows, echo.split('\n').length)
+    const messages = screenMessages(data.text, 'Codex', data.echoedRows)
+    assert.deepEqual(
+      messages.map((m) => m.role),
+      ['user', 'assistant', 'assistant'],
+    )
+    assert.equal(messages[0].text, echo.slice(2).replaceAll('\n  ', '\n'))
+    assert.equal(messages[1].text, '开头已滚出屏幕。')
+    assert.doesNotMatch(JSON.stringify(board.state()), /核对这两类文件|和依赖包的体积/)
+  }
+  assert.equal((await screen({ history: true })).echoedRows, undefined)
+  fx.body = pinned.replace('文件', '素材') + answer + footer
+  assert.equal((await screen()).echoedRows, undefined)
+  fx.body = pinned + answer + footer
+  fx.remote.turn++
+  assert.equal((await screen()).echoedRows, undefined)
+})
+
+test('an unconfirmed send cannot establish a Codex prompt boundary', async (t) => {
+  const { fx, take, action, screen } = await setup(t)
+  fx.started = false
+  const msg = await take()
+  assert.equal((await action('reply', msg)).started, false)
+  fx.body = '› ' + msg.text + '\n  还有一行\n• 结果\n› Ask Codex to do anything'
+  assert.equal((await screen()).echoedRows, undefined)
+})
+
 test('changed screen, turn, occupant, or a foreground shell precludes delivery even before resync', async (t) => {
   const { fx, take, action, localID, screen } = await setup(t)
   const msg = await take(localID)
@@ -675,6 +837,24 @@ test('Claude on a remote shell can continue a completed turn only with verified 
   assert.equal((await screen({ session })).ready, false)
   fx.local.status.state = 'idle'
   assert.equal((await screen({ session })).ready, false)
+  const draft = fx.localBody
+  fx.localBody = 'Settings\n  Esc to cancel'
+  const modal = await screen({ session })
+  assert.equal(modal.resumeMenu, 'terminal')
+  const claimed = await action('menu', {
+    session,
+    choice: 'resume',
+    confirmed: true,
+    revision: modal.revision,
+  })
+  const owned = await screen({ session, menuToken: claimed.menuToken })
+  assert.ok(owned.canDismiss && !owned.ready && !owned.canPermissions)
+  assert.deepEqual(owned.menuActions, [])
+  fx.localBody = draft
+  assert.equal(
+    (await action('dismiss', { session, menuToken: claimed.menuToken, revision: owned.revision })).code,
+    409,
+  )
   fx.local.foreground = { name: 'zsh', pid: 392 }
   assert.equal((await screen({ session })).code, 409)
   assert.equal(fx.sends.length, 0)
@@ -894,4 +1074,281 @@ test('prioritizing a native queue requires its own current receipt and never acc
   fx.body = original
   assert.equal((await action('reply', reply)).code, 409)
   assert.equal(fx.sends.length, 0)
+})
+
+test('Claude Code questions require a live reported question and the exact choices and checked state', async (t) => {
+  const { fx, screen, state, action } = await setup(t)
+  Object.assign(fx.remote, {
+    cols: 100,
+    rows: 40,
+    foreground: { name: '2.1.341', argv: ['claude'], pid: 352 },
+    status: { app: 'claude-code', state: 'blocked', kind: 'question' },
+  })
+  fx.body = ask
+  fx.stream.write('{"jsonrpc":"2.0","method":"event","params":{"kind":"status"}}\n')
+  let session
+  for (let i = 0; i < 50 && !session; i++) {
+    await delay(20)
+    session = (await state()).agents.find((a) => a.name === 'Claude Code')?.id
+  }
+  assert.ok(session)
+  const current = () => screen({ session })
+  const view = await current()
+  assert.equal(view.interaction?.detail, '要在哪里验证这次改动？')
+  assert.equal(view.interaction.freeform, 2)
+  assert.equal(view.ready, false)
+  assert.equal(view.canFollowup, false)
+  assert.equal(view.interaction.identity, undefined)
+  assert.equal((await screen({ session, history: true })).interaction, undefined)
+  const submit = (revision, data) => action('interact', { session, revision, confirmed: true, ...data })
+  for (const data of [
+    { choice: 0, confirmed: false },
+    { choice: 2, text: '/cmd' },
+    { choice: 2, text: 'a\nb' },
+    { choice: 0, text: 'b' },
+    { choice: [0] },
+    { choice: 3 },
+    { choice: 'open' },
+  ])
+    assert.equal((await submit(view.revision, data)).code, 409)
+  fx.body = ask.replace('测试环境', '生产环境')
+  assert.equal((await submit(view.revision, { choice: 1 })).code, 409)
+  fx.body = multiple
+  const multi = await current()
+  assert.equal(multi.interaction.multiple, true)
+  for (const choice of [1, [], [0, 0], [0, 3], [1, '0'], [2]])
+    assert.equal((await submit(multi.revision, { choice })).code, 409)
+  fx.body = multiple.replace('[ ]', '[✔]').replace('测试   Submit', '测试 ✔   Submit')
+  assert.equal((await submit(multi.revision, { choice: [1] })).code, 409)
+  fx.body = review
+  const last = await current()
+  assert.equal(last.interaction.submitAll, true)
+  assert.equal((await submit(last.revision, { choice: 1 })).code, 409)
+  fx.remote.status.kind = 'permission'
+  assert.equal((await current()).interaction, undefined)
+  fx.remote.status.kind = 'question'
+  fx.remote.status.state = 'working'
+  assert.equal((await current()).interaction, undefined)
+  fx.remote.status.state = 'blocked'
+  fx.remote.reported = false
+  assert.equal((await current()).interaction, undefined)
+  assert.deepEqual(fx.sends, [])
+})
+
+test('agy CLI survey offers skip only, keeps the model and context, and never grants ordinary input', async (t) => {
+  const { fx, screen, action, localID: session, state, api } = await setup(t, true, true)
+  fx.localBody = survey
+  assert.equal((await api('context', { session: undefined })).usage[session], 22)
+  fx.local.status.state = 'done'
+  const view = await screen({ session })
+  assert.equal(view.canSkipSurvey, true)
+  assert.equal(view.draft, false)
+  assert.equal(view.model, 'Neon High')
+  assert.equal(view.contextUsed, 22)
+  assert.equal(view.ready, false)
+  assert.equal(view.canFollowup, false)
+  assert.equal(view.canModel, false)
+  assert.equal(view.canCompact, false)
+  assert.equal(view.canPermissions, false)
+  assert.ok(!(await screen({ session, history: true })).canSkipSurvey)
+  const skip = { session, revision: view.revision, choice: 'skip', confirmed: true }
+  assert.equal((await action('take', skip)).code, 409)
+  assert.equal((await action('interact', skip, { cookie: '' })).code, 401)
+  for (const bad of [
+    { choice: 'open' },
+    { choice: '0' },
+    { choice: 0 },
+    { choice: 1 },
+    { choice: 3 },
+    { confirmed: false },
+    { text: '先别发送' },
+    { images: ['x'] },
+    { files: [{}] },
+    { lease: 'other' },
+    { delivery: 'queue' },
+  ])
+    assert.ok((await action('interact', { ...skip, ...bad })).code >= 400)
+  fx.localBody = survey.replace('23m', '22m')
+  assert.equal((await screen({ session })).revision, view.revision)
+  fx.localBody = survey.replace('下一步', '新回答')
+  assert.equal((await action('interact', skip)).code, 409)
+  fx.localBody = survey
+  fx.local.status.state = 'idle'
+  assert.equal((await screen({ session })).canSkipSurvey, true)
+  assert.equal((await screen({ session })).ready, false)
+  for (const bad of [
+    survey.replace('Idle', 'Working'),
+    survey.replace('Skip', 'Send'),
+    survey.replace('Good', 'Yes'),
+    survey.replace('[0]', '[4]'),
+    survey.replace(" How's", "> How's"),
+    survey.replace('Context', 'Budget'),
+    survey + '\n> 新草稿',
+    agyScreen('> 草稿'),
+  ]) {
+    fx.localBody = bad
+    assert.ok(!(await screen({ session })).canSkipSurvey)
+    assert.equal((await action('interact', skip)).code, 409)
+  }
+  fx.localBody = survey
+  for (const status of ['blocked', 'working', 'error']) {
+    fx.local.status.state = status
+    assert.ok(!(await screen({ session })).canSkipSurvey)
+  }
+  fx.local.status.state = 'done'
+  fx.local.reported = false
+  assert.ok(!(await screen({ session })).canSkipSurvey)
+  assert.doesNotMatch(JSON.stringify(await state()), /CLI experience/)
+  assert.deepEqual(fx.sends, [])
+})
+
+test('menu recovery signs ownership, never sends a key on adoption and survives reload', async (t) => {
+  const { fx, screen, action } = await setup(t)
+  Object.assign(fx.remote, { cols: 120, rows: 40 })
+  fx.body = [
+    '  Update Model Permissions',
+    '› 1. Ask for approval  Read and edit workspace files and run commands, with approval required for internet access or edits outside the workspace',
+    '  2. Read Only  Read workspace files, with approval required for edits or internet access',
+    '  enter select · esc back',
+  ].join('\n')
+  const first = await screen()
+  assert.equal(first.resumeMenu, 'permissions')
+  assert.ok(!first.modelMenu && !first.canDismiss && !first.ready)
+  const claim = { choice: 'resume', revision: first.revision, confirmed: true }
+  for (const extra of [
+    { confirmed: false },
+    { revision: 'stale' },
+    { text: 'x' },
+    { images: ['x'] },
+    { choice: 'enter' },
+  ])
+    assert.equal((await action('menu', { ...claim, ...extra })).code, 409)
+  const res = await action('menu', claim)
+  assert.ok(res.ok && res.menuToken)
+  const mine = await screen({ menuToken: res.menuToken })
+  assert.equal(mine.modelMenu.kind, 'permissions')
+  assert.equal(mine.resumeMenu, undefined)
+  assert.equal((await action('menu', claim)).code, 409)
+  const other = await screen()
+  assert.ok(!other.modelMenu && !other.canDismiss && other.resumeMenu)
+  const again = await action('menu', { ...claim, revision: other.revision })
+  assert.ok(again.menuToken && again.menuToken !== res.menuToken)
+  assert.equal((await screen({ menuToken: res.menuToken })).modelMenu, undefined)
+  assert.equal(
+    (await action('permissions', { revision: mine.revision, menuToken: res.menuToken, choice: 'cancel' }))
+      .code,
+    409,
+  )
+  assert.equal((await screen({ history: true })).resumeMenu, undefined)
+  fx.remote.status.state = 'working'
+  assert.equal((await screen()).resumeMenu, undefined)
+  assert.deepEqual(fx.sends, [])
+})
+
+test('only live menus offer bounded navigation, including q-only diff and agy footer', async (t) => {
+  const { fx, screen, action, localID } = await setup(t)
+  Object.assign(fx.remote, { cols: 120, rows: 40 })
+  fx.body = '── 100% ─\n ↑/↓ to scroll · pgup/pgdn to page · home/end to jump\n q close'
+  const diff = await screen()
+  assert.equal(diff.resumeMenu, 'terminal')
+  const { menuToken } = await action('menu', { choice: 'resume', revision: diff.revision, confirmed: true })
+  const view = await screen({ menuToken })
+  assert.ok(view.canDismiss && view.menuActions.includes('pageDown'))
+  for (const choice of ['enter', 'select', 'q', '__proto__', 'constructor', 'submit'])
+    assert.equal(
+      (await action('menu', { menuToken, choice, revision: view.revision, confirmed: true })).code,
+      409,
+    )
+  fx.body = 'a reply\n q close'
+  assert.ok(!(await screen()).overlay)
+  fx.localBody = agyScreen().replace('\uee9c', 'Keyboard: ↑/↓ Navigate  esc Go Back\n\n\uee9c')
+  assert.equal((await screen({ session: localID })).resumeMenu, 'terminal')
+  fx.localBody = agyScreen('> my draft')
+  assert.equal((await screen({ session: localID })).resumeMenu, undefined)
+  assert.deepEqual(fx.sends, [])
+})
+
+for (const name of ['Codex', 'Antigravity', 'Claude Code']) {
+  test(
+    name + ' can finish a late verified plain echo only in the sending tab, once, without a second paste',
+    async (t) => {
+      const { fx, screen, action, take, id, localID } = await setup(t, true, false, name === 'Claude Code')
+      const remote = name === 'Codex'
+      const session = remote ? id : localID
+      const term = remote ? fx.remote : fx.local
+      Object.assign(term, { rows: 40, cols: 100 })
+      term.status.state = 'done'
+      const paint = (body = '') => {
+        if (remote)
+          fx.body = [
+            '• 完成',
+            '› ' + (body || 'Ask Codex to do anything'),
+            '',
+            '  GPT-6.3-Astra medium · ~/work · never · Context 12% used',
+          ].join('\n')
+        else
+          fx.localBody =
+            name === 'Antigravity'
+              ? agyScreen('> ' + body)
+              : [rule, '❯\u00a0' + body, rule, '  ? for shortcuts'].join('\n')
+      }
+      paint()
+      const sent = []
+      fx.viewer = (value) => sent.push(value)
+      const msg = await take(session)
+      const failed = await action('reply', msg)
+      assert.equal(failed.code, 409)
+      assert.deepEqual(sent, ['\x1b[200~' + msg.text + '\x1b[201~'])
+      const read = () => screen({ session, lease: msg.lease })
+      assert.equal((await read()).waitingEcho, true)
+      if (remote) {
+        term.status.state = 'idle'
+        term.status_ms++
+      }
+      paint(msg.text + '改过')
+      assert.equal((await read()).resumeReply, undefined)
+      assert.equal(
+        (await action('reply', { ...msg, resume: true, revision: (await read()).revision })).code,
+        409,
+      )
+      paint(msg.text)
+      assert.equal((await screen({ session })).resumeReply, undefined)
+      const view = await read()
+      assert.equal(view.ready, false)
+      assert.equal(view.resumeReply, msg.text)
+      const retry = { ...msg, resume: true, revision: view.revision }
+      for (const invalid of [
+        { lease: 'other' },
+        { text: '其他消息' },
+        { delivery: 'steer' },
+        { revision: 'stale' },
+      ]) {
+        assert.notEqual((await action('reply', { ...retry, ...invalid })).code, 200)
+      }
+      assert.equal(sent.length, 1)
+      const accepted = await action('reply', retry)
+      assert.equal(accepted.code, 200, accepted.error)
+      assert.deepEqual(sent, ['\x1b[200~' + msg.text + '\x1b[201~', '\r'])
+      assert.equal((await action('reply', retry)).code, 409)
+      assert.equal((await read()).resumeReply, undefined)
+      assert.equal(sent.length, 2)
+    },
+  )
+}
+
+test('delayed remote echo is read again without repeating the paste or submit key', async (t) => {
+  const { fx, take, action } = await setup(t)
+  Object.assign(fx.remote, { cols: 120, rows: 40 })
+  fx.remote.status.state = 'done'
+  const msg = await take()
+  const sent = []
+  fx.viewer = (value) => {
+    sent.push(value)
+    if (sent.length === 1)
+      setTimeout(() => {
+        fx.body = fx.body.replace('Ask Codex to do anything', msg.text)
+      }, 2350)
+  }
+  assert.equal((await action('reply', msg)).code, 200)
+  assert.deepEqual(sent, ['\x1b[200~' + msg.text + '\x1b[201~', '\r'])
 })

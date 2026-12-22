@@ -43,6 +43,7 @@ export function openSession({
       <span id="historyEnd" hidden></span>
     </div>
     <div id="chat"><p class="chat-empty">正在载入对话…</p></div>
+    <section id="interaction" aria-label="需要确认" aria-live="polite" hidden></section>
     <pre id="screen" hidden aria-label="原始终端"></pre></div>
     ${tool('jump', '回到最新消息', 'arrow-down')}`,
     `<div class="composer">
@@ -57,16 +58,20 @@ export function openSession({
       <button id="cancelFollowup">取消</button><button id="saveFollowup">保存待办</button>
     </div>
     <div class="reply-note"><div class="reply-copy"><span id="feedback" role="status" hidden></span><span id="guidance"></span>
+    <span id="draftLimit" role="status" hidden></span>
+    <button id="makeAttachment" type="button" hidden>转为文本附件</button>
+    <button id="skipSurvey" type="button" hidden>跳过评价</button>
     <button id="reviewDetails" data-do="detail" hidden>查看提醒详情</button>
     <button id="accept" hidden>确认最新内容</button><button id="retake" hidden>重新接管</button>
-    <button id="giveBack" hidden>归还控制权</button><button id="dismissMenu" hidden>关闭菜单</button></div>
+    <button id="giveBack" hidden>归还控制权</button>
+    <div id="menuActions" hidden></div><button id="dismissMenu" hidden>关闭菜单</button></div>
     <button type="button" id="steer" hidden title="优先处理已排队的消息" aria-keyshortcuts="Meta+Enter Control+Enter" aria-describedby="guidance">${icon('zap', 14)}插队</button></div>
     <div id="plannedModel" hidden><span></span><button id="confirmModel" type="button">确认切换</button><button id="cancelModel" type="button">取消</button></div>
     <div id="compose">
     <section id="modelPicker" aria-label="模型选择" hidden></section>
     <div id="hints" role="listbox" aria-label="斜杠命令" hidden></div>
     <div id="attachments" hidden></div>
-    <textarea name="reply" rows="1" aria-label="回复内容" placeholder="给 ${esc(a.name)} 发消息…" autocomplete="off" maxlength="4000" enterkeyhint="send" aria-controls="hints" aria-autocomplete="list"></textarea>
+    <textarea name="reply" rows="1" aria-label="回复内容" placeholder="给 ${esc(a.name)} 发消息…" autocomplete="off" enterkeyhint="send" aria-controls="hints" aria-autocomplete="list"></textarea>
     <div class="session-actions">
     <input type="file" id="picker" hidden multiple>
     ${supported ? '<button type="button" id="moreButton" class="chat-tool" aria-label="添加附件或修改权限" title="添加附件或修改权限" aria-expanded="false" aria-controls="plusMenu">' + icon('plus', 21) + '</button><section id="plusMenu" aria-label="附件和权限" hidden></section>' : ''}
@@ -104,6 +109,8 @@ export function openSession({
     revision,
     history = false,
     historyError = '',
+    syncLost = false,
+    offerFile = false,
     terminal = false,
     liveView = false,
     stopped = false,
@@ -119,6 +126,10 @@ export function openSession({
     preview,
     planned,
     menuToken,
+    decision,
+    answerDraft,
+    interactionKey,
+    beforeBlock,
     modelKey = '',
     modelName = '',
     effortModel = '',
@@ -138,6 +149,8 @@ export function openSession({
   function note(text, error = false) {
     if (stopped) return
     clearTimeout(feedbackTimer)
+    offerFile = false
+    updateLimit()
     $('feedback').textContent = text
     $('feedback').hidden = !text
     $('feedback').classList.toggle('warning', error)
@@ -146,16 +159,34 @@ export function openSession({
         if (!stopped) note('')
       }, 4000)
   }
-  const wrongTarget = () => uploads.length > 0 && snap?.canAttach === false
+  const wrongTarget = () => uploads.length > 0 && snap?.canAttach === false && !snap?.canSkipSurvey
   const hasContent = () => !!draft.value.trim() || uploads.length > 0
+  const tooLong = () => draft.value.trim().length > 4000
+  function updateLimit() {
+    const visible = !$('compose').hidden
+    const long = visible && tooLong()
+    const full = uploads.length >= 3
+    $('draftLimit').hidden = !long
+    const message = long ? '超过 4000 字符，已保留全文。' + (full ? '请缩短内容或移除一个附件。' : '') : ''
+    if ($('draftLimit').textContent !== message) $('draftLimit').textContent = message
+    $('makeAttachment').hidden = !visible || full || (!long && !offerFile)
+    $('makeAttachment').disabled = loadingFiles || submitting || saving || draft.readOnly
+  }
   function resize() {
     draft.style.height = 'auto'
     draft.style.height = Math.min(145, draft.scrollHeight) + 'px'
   }
+  const jump = $('jump')
+  const newContent = document.createElement('span')
+  newContent.textContent = '有新内容'
+  newContent.hidden = true
+  jump.append(newContent)
   function updateReadingPosition() {
     const latest = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 48
     const review = entry()?.review
-    $('jump').hidden = latest || history
+    jump.hidden = latest || history
+    if (jump.hidden) newContent.hidden = true
+    jump.setAttribute('aria-label', newContent.hidden ? '回到最新消息' : '有新内容，回到最新消息')
     $('seen').hidden =
       !latest ||
       !displayedReview ||
@@ -228,17 +259,325 @@ export function openSession({
     }
     for (const button of models.querySelectorAll('button')) button.disabled = !!locked
   }
+  function renderClaudeQuestion(box, prompt, locked) {
+    const { multiple, choices, count, submitAll, freeform } = prompt
+    const key = snap.revision
+    answerDraft ??= { revision: key, picks: prompt.checked || [], text: '' }
+    if (interactionKey !== key) {
+      interactionKey = key
+      const type = multiple ? 'checkbox' : 'radio'
+      const options = submitAll
+        ? ''
+        : choices
+            .map(
+              ({ index, label, description }) =>
+                `<label class="ask-option"><input name="claude-choice" type="${type}" value="${index}">
+        <span>${esc(label)}${description ? `<small>${esc(description)}</small>` : ''}</span></label>`,
+            )
+            .join('') +
+          `<div class="ask-option"><input name="claude-choice" type="${type}" value="${freeform}" aria-label="其他">
+        <input type="text" aria-label="自定义回答" placeholder="其他回答…" autocomplete="off" maxlength="500"></div>`
+      box.innerHTML = `<div class="interaction-heading">${icon('hand', 19)}
+          <strong>${submitAll ? '核对 Claude Code 回答' : 'Claude Code 提问'}</strong><span class="grow"></span>
+          <small>${count > 1 ? '共 ' + count + ' 题' : ''}${multiple ? (count > 1 ? ' · ' : '') + '可多选' : ''}</small></div>
+        <pre>${esc(prompt.detail)}</pre>
+        ${options}
+        <div class="ask-actions"><button type="button" class="btn primary" data-claude>${submitAll ? '确认提交全部' : count > 1 ? '确认本题' : '确认提交'}</button></div>`
+      if (!submitAll) {
+        const items = Array.from(box.querySelectorAll('[name=claude-choice]'))
+        const field = box.querySelector('input[type=text]')
+        field.value = answerDraft.text
+        for (const item of items) item.checked = answerDraft.picks.includes(Number(item.value))
+        const update = () => {
+          answerDraft = {
+            revision: key,
+            text: field.value,
+            picks: items.filter((el) => el.checked).map((el) => Number(el.value)),
+          }
+          renderClaudeQuestion(box, prompt, false)
+        }
+        for (const item of items) item.onchange = update
+        field.oninput = () => {
+          items.at(-1).checked = !!field.value.trim()
+          update()
+        }
+      }
+    }
+    for (const el of box.querySelectorAll('input')) el.disabled = !!locked
+    const { picks, text } = answerDraft
+    box.querySelector('[data-claude]').disabled =
+      !!locked || (!submitAll && (!picks.length || (picks.includes(freeform) && !text.trim())))
+  }
+  function renderInteraction(locked) {
+    const box = $('interaction')
+    const prompt = snap?.interaction
+    box.hidden = !prompt || history || terminal
+    if (!prompt || history || terminal || decision?.revision !== snap.revision) decision = undefined
+    if (answerDraft?.revision !== snap?.revision) answerDraft = undefined
+    if (box.hidden) {
+      interactionKey = undefined
+      box.replaceChildren()
+      return
+    }
+    box.classList.toggle('agent-question', codex || prompt.kind === 'claude')
+    if (prompt.kind === 'claude') return renderClaudeQuestion(box, prompt, locked)
+    const key = JSON.stringify([snap.revision, decision?.index])
+    if (interactionKey !== key) {
+      interactionKey = key
+      const chosen = decision?.text
+        ? { label: decision.text }
+        : prompt.choices.find((item) => item.index === decision?.index)
+      const confirm = prompt.submitAll
+        ? '确认提交全部'
+        : prompt.question
+          ? '确认提交'
+          : chosen?.index === 0
+            ? '确认允许'
+            : '确认拒绝'
+      const buttons = chosen
+        ? `<button type="button" class="btn" data-return>返回选择</button>
+           <button type="button" class="btn primary" data-confirm>${confirm}</button>`
+        : prompt.choices
+            .map(
+              ({ index, label }) =>
+                `<button type="button" class="btn ${!prompt.question && index === 0 ? 'primary' : ''}" data-answer="${index}">${esc(label)}</button>`,
+            )
+            .join('')
+      const free = !chosen && Number.isInteger(prompt.freeform)
+      const title = codex
+        ? 'Codex 提问' + (prompt.count > 1 ? ' · ' + prompt.number + ' / ' + prompt.count : '')
+        : prompt.question
+          ? 'Antigravity 需要你的选择'
+          : 'Antigravity 请求' + esc(prompt.title)
+      box.innerHTML =
+        prompt.kind === 'queued'
+          ? `<div class="interaction-heading">${icon('hand', 18)}
+        <strong>Codex 有 ${prompt.count} 个问题待回答</strong><span class="grow"></span>
+        <button type="button" class="btn primary" data-nav="open">查看问题</button></div>`
+          : `<div class="interaction-heading">${icon(prompt.question ? 'hand' : 'shield-check', 19)}
+        <strong>${title}</strong>
+        ${!chosen && prompt.kind === 'async' ? '<span class="grow"></span><button type="button" data-nav="back">稍后回答</button>' : ''}</div>
+        <pre>${esc(prompt.detail)}</pre>
+        ${chosen ? `<p aria-live="polite">已选「${esc(chosen.label)}」${prompt.question ? '' : '，不更改后续权限'}。</p>` : ''}
+        <div class="interaction-actions">${buttons}</div>
+        ${
+          free
+            ? `<div class="question-write"><input type="text" aria-label="自定义回答" placeholder="${prompt.choices.length ? '其他回答…' : '输入回答…'}" maxlength="500" autocomplete="off">
+        <button type="button" class="btn" data-write>继续</button></div>`
+            : ''
+        }`
+      const field = box.querySelector('input')
+      if (field) {
+        field.value = answerDraft?.text || ''
+        field.oninput = () => {
+          answerDraft = { revision: snap.revision, text: field.value }
+        }
+        field.onkeydown = (e) => {
+          if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+            e.preventDefault()
+            box.querySelector('[data-write]').click()
+          }
+        }
+      }
+    }
+    for (const el of box.querySelectorAll('button,input')) el.disabled = !!locked
+  }
+  $('interaction').onclick = async (e) => {
+    const button = e.target.closest('button')
+    if (
+      !button ||
+      button.disabled ||
+      !snap?.interaction ||
+      stopped ||
+      submitting ||
+      history ||
+      terminal ||
+      editing ||
+      saving ||
+      loadingFiles ||
+      snap.pending
+    )
+      return
+    const navigation = button.dataset.nav
+    if (button.hasAttribute('data-claude')) {
+      if (answerDraft?.revision !== snap.revision) return
+      const { multiple, freeform, submitAll } = snap.interaction
+      const { revision, picks } = answerDraft
+      const text = picks.includes(freeform) ? answerDraft.text.trim() : undefined
+      if (text && /^[!/]/.test(text)) return note('回答不能以 ! 或 / 开头。', true)
+      decision = { revision, index: submitAll ? 0 : multiple ? picks : picks[0], text }
+    } else if (!navigation && !button.hasAttribute('data-confirm')) {
+      const choice = snap.interaction.choices.find((c) => c.index === Number(button.dataset.answer))
+      decision = choice ? { revision: snap.revision, index: choice.index } : undefined
+      if (button.hasAttribute('data-write')) {
+        const text = $('interaction').querySelector('input').value.trim()
+        if (!text || /^[!/]/.test(text)) return note('请输入回答，不能以 ! 或 / 开头。', true)
+        decision = { revision: snap.revision, index: snap.interaction.freeform, text }
+      }
+      controls()
+      $('interaction').scrollIntoView({ block: 'nearest' })
+      return
+    }
+    if ((!navigation && (!decision || decision.revision !== snap.revision)) || e.detail > 1) return
+    const {
+      index,
+      revision: shown,
+      text,
+    } = navigation ? { index: navigation, revision: snap.revision } : decision
+    submitting = true
+    ++serial
+    updating = false
+    note('')
+    controls()
+    try {
+      const result = await request('action', {
+        op: 'interact',
+        session,
+        revision: shown,
+        choice: index,
+        text,
+        confirmed: true,
+      })
+      if (!navigation)
+        note(
+          result?.review
+            ? '请核对全部回答'
+            : result?.more
+              ? '已确认，请继续下一题'
+              : snap.interaction.question
+                ? '已提交回答'
+                : '已提交本次选择',
+        )
+    } catch (error) {
+      note(error.message, true)
+    } finally {
+      decision = undefined
+      submitting = false
+      if (!stopped) await load(false, true)
+      await refreshBoard()
+    }
+  }
+  let menuRevision, menuConfirmation
+  function renderMenuActions(locked) {
+    const el = $('menuActions')
+    el.hidden = history || !terminal || !(snap?.resumeMenu || snap?.menuActions?.length)
+    if (el.hidden) {
+      if (!snap?.overlay) menuRevision = menuConfirmation = undefined
+      return
+    }
+    if (menuRevision !== snap.revision) {
+      menuRevision = snap.revision
+      menuConfirmation = undefined
+      const labels = {
+        resume: snap.menuOwned
+          ? '接管菜单'
+          : snap.resumeMenu === 'permissions'
+            ? '继续选择权限'
+            : snap.resumeMenu === 'model'
+              ? '继续选择模型'
+              : '继续操作',
+        up: '↑',
+        down: '↓',
+        left: '←',
+        right: '→',
+        pageUp: '上一页',
+        pageDown: '下一页',
+        select: '选择当前项',
+        toggle: '切换启用状态',
+        insert: '插入到草稿',
+        submit: snap.menuForm === 'Name thread' ? '确认改名' : '开始审查',
+      }
+      const field = snap.menuForm === 'Name thread' ? '新会话名称' : '自定义审查要求'
+      el.innerHTML =
+        (snap.menuForm
+          ? '<input maxlength="240" autocomplete="off" aria-label="' +
+            field +
+            '" placeholder="' +
+            field +
+            '">'
+          : '') +
+        (snap.resumeMenu ? ['resume'] : snap.menuActions)
+          .map((k) => '<button type="button" data-menu="' + esc(k) + '">' + esc(labels[k]) + '</button>')
+          .join('')
+    }
+    for (const child of el.children) child.disabled = !!locked
+  }
+  $('menuActions').onclick = async (e) => {
+    const button = e.target.closest('[data-menu]')
+    if (
+      !button ||
+      button.disabled ||
+      submitting ||
+      !snap ||
+      snap.revision !== menuRevision ||
+      history ||
+      stopped
+    )
+      return
+    const choice = button.dataset.menu
+    if ((choice === 'resume' && snap.menuOwned) || choice === 'toggle') {
+      if (menuConfirmation !== choice) {
+        menuConfirmation = choice
+        button.textContent = choice === 'resume' ? '确认从其他页面接管' : '确认立即更改'
+        return
+      }
+    }
+    const text = $('menuActions').querySelector('input')?.value.trim()
+    if (choice === 'submit' && !text) return note('请先填写内容。', true)
+    const previous = snap.revision
+    submitting = true
+    ++serial
+    updating = false
+    note('')
+    controls()
+    try {
+      const result = await request('action', {
+        op: 'menu',
+        session,
+        choice,
+        revision: previous,
+        menuToken,
+        confirmed: true,
+        text,
+      })
+      if (stopped) return
+      menuToken = result.menuToken
+      if (result.skill) {
+        draft.value = result.skill + ' ' + draft.value
+        revision = result.revision
+        resize()
+      } else if (hasContent() && revision === previous && result.revision) revision = result.revision
+    } catch (e) {
+      if (!stopped) note(e.message, true)
+    } finally {
+      submitting = false
+      if (!stopped) await load(false, true)
+    }
+  }
+  function canResumeReply() {
+    return (
+      !!snap?.resumeReply &&
+      leases.has(session) &&
+      !uploads.length &&
+      !history &&
+      normalizedCommand(draft.value) === snap.resumeReply
+    )
+  }
   function controls() {
     const mine = snap?.mine && leases.has(session),
       other = snap?.manual && !mine
-    const stale = hasContent() && revision !== snap?.revision
+    const resume = canResumeReply()
+    const stale = !resume && hasContent() && revision !== snap?.revision
     const menu = snap?.modelMenu || preview
-    const locked = submitting || saving || snap?.pending
+    const locked = submitting || saving || snap?.pending || syncLost
     const ready = !!snap?.ready && !locked && !history
     const canFollowup = !!snap?.canFollowup && !locked && !history
-    const sendable = ready || canFollowup
+    const survey = agy && snap?.canSkipSurvey && !history && !syncLost
+    const sendable = ready || canFollowup || ((survey || resume) && !locked)
+    $('skipSurvey').hidden = !survey || !!locked || !!editing || loadingFiles
     const current = entry()
     const state = snap?.status || current?.agent.status || a.status
+    renderInteraction(locked || editing || loadingFiles)
     const dot = ['idle', 'done'].includes(state) ? (current?.review ? 'unread' : 'idle') : state
     $('agentState').innerHTML = `<i class="dot ${esc(dot)}"></i>${esc(statusLabel({ ...a, status: state }))}`
     const related = current?.related || []
@@ -254,7 +593,7 @@ export function openSession({
       linked.querySelector('summary').textContent = '关联待办 · ' + related.length
       $('relatedRows').innerHTML = related.map(taskRow).join('')
     }
-    $('resultActions').hidden = !snap || history || !!editing || !!snap?.overlay
+    $('resultActions').hidden = !snap || history || !!editing || !!snap?.overlay || !!snap?.interaction
     $('reviewDetails').hidden =
       history ||
       !current?.review ||
@@ -296,11 +635,13 @@ export function openSession({
     $('latest').hidden = !history
     for (const id of ['past', 'latest', 'reload']) $(id).disabled = !!locked || (updating && history)
     if (editing || menu || loadingFiles || !snap || snap.overlay) $('past').disabled = true
+    if (syncLost) $('reload').disabled = false
     $('showChat').disabled = $('showRaw').disabled = reading
     $('accept').hidden = !(stale && sendable && !other)
     $('retake').hidden = !(sendable && other)
     $('giveBack').hidden = history || !mine || !!locked
     $('dismissMenu').hidden = !!menu || !snap?.canDismiss || !!locked || history
+    renderMenuActions(locked || editing || loadingFiles)
     const compactReason =
       state === 'working'
         ? '会话空闲后可压缩'
@@ -320,8 +661,10 @@ export function openSession({
       history || !!menu || !!snap?.overlay || !(native || a.name === 'Claude Code'),
       compactReason,
     )
-    $('compose').hidden = (!!snap?.overlay && !menu) || history
-    draft.readOnly = !!locked || !!menu
+    $('compose').hidden =
+      (!!snap?.overlay && !menu) || history || (!!snap?.interaction && snap.interaction.kind !== 'queued')
+    draft.readOnly = !!(submitting || saving || snap?.pending || menu)
+    updateLimit()
     const input = normalizedCommand(draft.value)
     const command = native && !uploads.length && input
     const working = state === 'working' && supported
@@ -329,26 +672,29 @@ export function openSession({
     const queue = working && !input.startsWith('/') && snap?.queue?.proof
     steer.hidden =
       !queue || !snap?.canFollowup || history || !!menu || !!editing || !!planned || !!other || !!stale
-    const sendLabel = queue ? '排队发送' : '发送回复'
+    const sendLabel = resume ? '继续发送' : queue ? '排队发送' : '发送回复'
     if (send.title !== sendLabel) {
       send.title = sendLabel
       send.setAttribute('aria-label', sendLabel)
       $('keyTip').textContent = queue ? 'Enter 排队 · Shift + Enter 换行' : 'Enter 发送 · Shift + Enter 换行'
     }
     send.disabled =
+      tooLong() ||
       !!menu ||
       !!planned ||
       !!locked ||
       !!editing ||
       !!other ||
       loadingFiles ||
-      (agy && command === '/effort'
-        ? !snap?.canEffort
-        : command === '/model'
-          ? !(snap?.canModel || snap?.status === 'working')
-          : !sendable || !!stale || !hasContent() || wrongTarget() || (working && input.startsWith('/')))
+      (codex && command === '/permissions'
+        ? !snap?.canPermissions
+        : agy && command === '/effort'
+          ? !snap?.canEffort
+          : command === '/model'
+            ? !(snap?.canModel || snap?.status === 'working')
+            : !sendable || !!stale || !hasContent() || wrongTarget() || (working && input.startsWith('/')))
     steer.disabled = steer.hidden || !canFollowup || loadingFiles
-    $('plannedModel').hidden = !planned || !!menu || history
+    $('plannedModel').hidden = !planned || !!menu || history || !!snap?.interaction
     $('plannedModel').querySelector('span').textContent = planned ? '已预选 ' + planned : ''
     $('confirmModel').disabled = !!locked || !!editing || !snap?.canModel
     $('confirmModel').textContent =
@@ -395,30 +741,55 @@ export function openSession({
             : !snap
               ? '正在同步…'
               : snap.overlay
-                ? snap.canDismiss
-                  ? a.name + ' 菜单已打开。'
-                  : '请在 Herdr 中操作或关闭此菜单。'
-                : state === 'working'
-                  ? workingHint()
-                  : state === 'blocked'
-                    ? '需要在 Herdr 中处理交互提示。'
-                    : snap.resumeEffort
-                      ? '终端已输入 /effort，点击下方按钮继续。'
-                      : snap.resumeModel
-                        ? '终端已输入 /model，点模型名继续选择。'
-                        : snap.draft
-                          ? '终端中有草稿或菜单，请在 Herdr 中核对。'
-                          : !ready
-                            ? '暂时只读，等待终端就绪。'
-                            : other
-                              ? '另一页面已接管。'
-                              : wrongTarget()
-                                ? '当前终端无法安全接收附件。'
-                                : stale
-                                  ? '写草稿时会话有更新，确认后可发送。'
-                                  : ''
-    $('guidance').textContent = hint
-    $('guidance').hidden = !hint
+                ? !terminal
+                  ? '切回终端可操作菜单。'
+                  : snap.resumeMenu || snap.menuActions?.length
+                    ? ''
+                    : snap.canDismiss
+                      ? a.name + ' 菜单已打开。'
+                      : '请在 Herdr 中操作或关闭此菜单。'
+                : snap.interaction
+                  ? terminal
+                    ? '切回对话可处理此请求。'
+                    : ''
+                  : state === 'working'
+                    ? workingHint()
+                    : state === 'blocked'
+                      ? '无法核对当前提示，请在 Herdr 中处理。处理后会自动恢复。'
+                      : snap.resumePermissions
+                        ? '点击「＋ → 会话权限」继续选择。'
+                        : snap.resumeEffort
+                          ? '终端已输入 /effort，点击下方按钮继续。'
+                          : snap.resumeModel
+                            ? '终端已输入 /model，点模型名继续选择。'
+                            : survey
+                              ? stale
+                                ? '会话有更新，确认后可发送。'
+                                : hasContent() && !input.startsWith('/')
+                                  ? '发送时会自动跳过评价。'
+                                  : 'agy 邀请你评价 CLI。'
+                              : snap.draft
+                                ? '终端中有草稿或菜单，请在 Herdr 中核对。'
+                                : !ready
+                                  ? '暂时只读，等待终端就绪。'
+                                  : other
+                                    ? '另一页面已接管。'
+                                    : wrongTarget()
+                                      ? '当前终端无法安全接收附件。'
+                                      : stale
+                                        ? '写草稿时会话有更新，确认后可发送。'
+                                        : ''
+    let guidance = hint
+    if (syncLost) guidance = '同步中断，正在重试。'
+    else if (!locked && !history) {
+      if (snap?.waitingEcho) guidance = '正在核对终端草稿，请稍候…'
+      else if (snap?.resumeReply)
+        guidance = resume
+          ? '已核对终端草稿，再次发送即可提交，不会重复粘贴。'
+          : '与终端草稿不一致，恢复原文并移除附件后可继续发送。'
+    }
+    $('guidance').textContent = guidance
+    $('guidance').hidden = !guidance
     $('showChat').setAttribute('aria-pressed', String(!terminal))
     $('showRaw').setAttribute('aria-pressed', String(terminal))
     raw.hidden = !terminal
@@ -440,6 +811,7 @@ export function openSession({
   function choose(i) {
     const c = options[i]
     if (!c) return
+    if (c.name === '/permissions' && snap?.canPermissions) return changePermission('open', false, true)
     if (c.name === '/effort' && snap?.canEffort && !modelButton.disabled)
       return selectModel('openEffort', true)
     if (c.name === '/model' && !modelButton.disabled && !snap?.resumeEffort) return selectModel('open', true)
@@ -481,6 +853,7 @@ export function openSession({
     el.scrollIntoView({ block: 'nearest' })
   }
   function updateDraft(menu = true) {
+    if (offerFile) note('')
     if (!hasContent()) revision = undefined
     else if (!revision) revision = snap?.revision
     if (menu) suggest()
@@ -565,6 +938,7 @@ export function openSession({
       previews()
       note('')
       draft.focus()
+      return true
     } catch {
       if (!stopped) note('无法读取附件。', true)
     } finally {
@@ -572,7 +946,25 @@ export function openSession({
       if (!stopped) updateDraft()
     }
   }
-  async function load(past = false, force = false) {
+  // A terminal can drop rows at the top as it appends at the bottom.
+  // Keep the first surviving visible message at the same viewport offset.
+  function readingAnchor() {
+    const view = feed.getBoundingClientRect()
+    const visible = []
+    for (const row of chat.children) {
+      const rect = row.getBoundingClientRect()
+      if (rect.top >= view.bottom) break
+      if (rect.bottom > view.top) visible.push([row, rect.top])
+    }
+    return () => {
+      for (const [row, y] of visible) {
+        if (row.parentNode !== chat) continue
+        feed.scrollTop += row.getBoundingClientRect().top - y
+        break
+      }
+    }
+  }
+  async function load(past = false, force = false, keepPosition = false) {
     if (
       stopped ||
       submitting ||
@@ -582,6 +974,7 @@ export function openSession({
       return
     const cursor = past && !(terminal && snap?.messages) ? snap?.historyPage?.next : undefined
     const n = ++serial
+    let received = false
     updating = true
     const switched = history !== past
     if (switched && past) liveView = terminal
@@ -606,6 +999,7 @@ export function openSession({
         menuToken,
       })
       if (stopped || n !== serial) return
+      received = true
       const content = terminal ? raw : chat
       const height = content.offsetHeight
       const top = feed.scrollTop
@@ -613,23 +1007,50 @@ export function openSession({
         if (data.messages) data.messages = [...data.messages, ...snap.messages]
         else data.text += snap.text
       }
-      const follow = force || !snap || feed.scrollHeight - feed.scrollTop - feed.clientHeight < 65
-      if (!data.mine) leases.delete(session)
+      const follow = (force && !keepPosition) || !snap || feed.scrollHeight - top - feed.clientHeight < 48
+      syncLost = false
+      if (data.waitingEcho || data.resumeReply) {
+        if (!snap?.waitingEcho && !snap?.resumeReply) note('')
+      } else if (!past && !data.mine && !data.pending) leases.delete(session)
       if (data.model) modelName = data.model
+      if (!past && data.status === 'blocked' && beforeBlock === undefined) {
+        beforeBlock = terminal
+        terminal = !data.interaction
+        closeHints()
+      } else if (!past && data.status !== 'blocked' && beforeBlock !== undefined) {
+        terminal = beforeBlock
+        beforeBlock = undefined
+      } else if (!past && data.status === 'blocked' && !!data.interaction !== !!snap?.interaction)
+        terminal = !data.interaction
       if (data.overlay && !data.modelMenu) terminal = true
       else if (snap?.overlay && !snap?.modelMenu) terminal = false
       snap = data
       if (!past) updateContext(data.contextUsed)
       displayedReview = past || data.overlay ? undefined : review
-      if (raw.textContent !== data.text.trimEnd()) raw.textContent = data.text.trimEnd()
-      const key = JSON.stringify(data.messages || data.text)
+      const rawChanged = raw.textContent !== data.text.trimEnd()
+      if (rawChanged) raw.textContent = data.text.trimEnd()
+      let visible = data
+      if (data.interaction) {
+        const lines = data.text.split('\n')
+        const { kind, start } = data.interaction
+        if (kind === 'queued') lines.splice(start, 3)
+        else lines.splice(start)
+        visible = { ...data, text: lines.join('\n') }
+      }
+      const key = JSON.stringify(visible.messages || [visible.text, visible.echoedRows])
       if (data.modelMenu && !painted) chat.textContent = '请选择一项或关闭菜单，返回对话。'
+      let changed = false,
+        restore
       if (!data.modelMenu && painted !== key) {
+        if (!past && !follow && top > 0 && !terminal && !chat.hidden) restore = readingAnchor()
         painted = key
-        paintChat(chat, data, { icon, esc, notify: note, agent: a.name })
+        if (data.interaction && !visible.text.trim() && !visible.messages) chat.replaceChildren()
+        else changed = paintChat(chat, visible, { icon, esc, notify: note, agent: a.name })
       }
       $('syncText').textContent = past ? '历史记录' : data.messages ? '原始消息' : '终端同步'
+      if (!past && !follow && (terminal ? rawChanged : changed)) newContent.hidden = false
       show(terminal, !past && follow)
+      restore?.()
       if (past) {
         // Open just above the first live row. Subsequent pages should not
         // move the lines the reader is looking at.
@@ -641,6 +1062,13 @@ export function openSession({
       if (past) {
         historyError = e.message
         $('syncText').textContent = '回读失败'
+        return
+      }
+      // Keep the last screen for reading on transport errors only. Never
+      // reuse it for writes, or on access/session changes (4xx).
+      syncLost = !received && !!snap && (!e.status || e.status >= 500)
+      if (syncLost) {
+        $('syncText').textContent = '上次画面'
         return
       }
       snap = undefined
@@ -663,7 +1091,7 @@ export function openSession({
     controls()
   }
   async function saveTask(markRead) {
-    if (saving || stopped || submitting) return
+    if (saving || stopped || submitting || syncLost) return
     updateReadingPosition()
     const result = markRead ? displayedReview : editing?.conflict ? undefined : editing?.review
     if (markRead && (!result || $('seen').hidden || history)) return
@@ -733,8 +1161,8 @@ export function openSession({
       if (!saving) closeFollowup()
     }
   }
-  async function changePermission(choice, confirmed = false) {
-    if (!snap || stopped || submitting || saving || loadingFiles || history || editing) return
+  async function changePermission(choice, confirmed = false, fromCommand = false) {
+    if (!snap || stopped || syncLost || submitting || saving || loadingFiles || history || editing) return
     const previous = snap.revision
     if (choice === 'open' || choice === 'nextMode') {
       if (!snap.canPermissions) return
@@ -760,8 +1188,14 @@ export function openSession({
         if (menuToken) cancelOnClose(result.revision, 'permissions')
         return
       }
+      if (fromCommand) {
+        draft.value = ''
+        revision = undefined
+        resize()
+      }
       if (hasContent() && revision === previous) revision = result.revision
-      if (choice !== 'open' && choice !== 'cancel')
+      if (result.notice) note(result.notice)
+      else if (choice !== 'open' && choice !== 'cancel')
         note('当前权限 · ' + permissionLabel(result.permissionMode || choice))
     } catch (e) {
       if (!stopped) note(e.message, true)
@@ -883,10 +1317,13 @@ export function openSession({
     }
   }
   async function act(op, priority = false) {
-    if (!snap || stopped || submitting || history) return
+    if (!snap || stopped || submitting || syncLost || history) return
+    const skipping = op === 'skipSurvey'
+    if (skipping && ($('skipSurvey').hidden || composing)) return
     const compacting = op === 'compact'
     if (compacting && ($('compactContext').disabled || composing)) return
     const replying = op === 'reply'
+    const resume = replying && canResumeReply()
     const promoting = op === 'promote'
     const sending = replying || compacting || promoting
     if (promoting && (steer.hidden || steer.disabled || composing || !snap.queue?.proof)) return
@@ -901,6 +1338,7 @@ export function openSession({
     if (replying) {
       if (send.disabled || composing) return
       const text = normalizedCommand(draft.value)
+      if (text === '/permissions' && codex && !uploads.length) return changePermission('open', false, true)
       if (text === '/effort' && agy && !uploads.length) return selectModel('openEffort', true)
       if (text === '/model' && native && !uploads.length) {
         if (modelButton.disabled) return note('请在会话空闲且输入框可用时切换模型。', true)
@@ -930,8 +1368,16 @@ export function openSession({
       })
     try {
       let rev = snap.revision
-      if (sending && !snap.mine) {
-        const taken = await post('take')
+      if (skipping || (replying && snap.canSkipSurvey)) {
+        const skipped = await post('interact', rev, { choice: 'skip', confirmed: true })
+        if (stopped) return
+        if (!skipped.ok || !skipped.revision) return note('未能核对输入框，请查看终端。', true)
+        if (revision === rev) revision = skipped.revision
+        rev = skipped.revision
+        if (skipping) return note('已跳过评价')
+      }
+      if (sending && !snap.mine && !resume) {
+        const taken = await post('take', rev)
         leases.set(session, taken.lease)
         rev = taken.revision
         if (stopped) {
@@ -949,17 +1395,21 @@ export function openSession({
               rev,
               replying
                 ? {
+                    resume: resume || undefined,
                     text: normalizedCommand(draft.value),
                     images: uploads.filter((f) => f.image).map((f) => f.url),
                     files: uploads.filter((f) => !f.image).map((f) => ({ name: f.name, data: f.url })),
                   }
-                : {},
+                : op === 'dismiss'
+                  ? { menuToken }
+                  : {},
             )
       if (data.lease) leases.set(session, data.lease)
       else leases.delete(session)
       if (replying) drafts.delete(session)
       if (stopped) return
       if (replying) {
+        menuToken = data.menuToken
         uploads = []
         previews()
         draft.value = ''
@@ -985,7 +1435,10 @@ export function openSession({
           terminal = true
       }
       if (compacting) note('已提交压缩，用量会自动更新。')
-      if (op === 'dismiss') terminal = false
+      if (op === 'dismiss') {
+        menuToken = data.menuToken
+        terminal = false
+      }
     } catch (e) {
       if (!stopped)
         note(
@@ -994,6 +1447,7 @@ export function openSession({
             : e.message,
           true,
         )
+      if (!stopped && replying && e.status === 422 && draft.value.trim()) offerFile = true
     } finally {
       if (delivery) {
         pendingReplies.delete(session)
@@ -1074,8 +1528,37 @@ export function openSession({
       void selectModel('cancel')
   }
   const escapeMenu = (e) => {
+    if (e.isComposing || e.keyCode === 229 || document.querySelector('dialog[open]')) return
     if (supported && tools.keys(e)) return
-    if (e.key === 'Escape' && !document.querySelector('dialog[open]') && (snap?.modelMenu || preview)) {
+    if (
+      native &&
+      !models.hidden &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      (e.target === document.body || e.target === modelButton || models.contains(e.target)) &&
+      ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)
+    ) {
+      const choices = Array.from(models.querySelectorAll('.model-options button:enabled'))
+      if (!choices.length) return
+      e.preventDefault()
+      const i = choices.indexOf(document.activeElement)
+      const last = choices.length - 1
+      const at =
+        e.key === 'Home'
+          ? 0
+          : e.key === 'End'
+            ? last
+            : e.key === 'ArrowUp'
+              ? i <= 0
+                ? last
+                : i - 1
+              : (i + 1) % choices.length
+      choices[at].focus({ preventScroll: true })
+      choices[at].scrollIntoView({ block: 'nearest' })
+      return
+    }
+    if (e.key === 'Escape' && (snap?.modelMenu || preview)) {
       e.preventDefault()
       e.stopPropagation()
       if (!e.repeat)
@@ -1085,6 +1568,16 @@ export function openSession({
   document.addEventListener('keydown', escapeMenu, true)
   root.addEventListener('pointerdown', outside)
   if (supported) {
+    $('makeAttachment').onclick = async () => {
+      const body = draft.value
+      if (!body.trim() || $('makeAttachment').hidden) return
+      const file = new File([body], '消息.txt', { type: 'text/plain' })
+      if ((await addAttachments([file])) && !stopped && draft.value === body) {
+        draft.value = '请阅读附件「消息.txt」中的消息并回复。'
+        updateDraft()
+        draft.select()
+      }
+    }
     picker.onchange = () => {
       void addAttachments(picker.files)
       picker.value = ''
@@ -1105,7 +1598,9 @@ export function openSession({
   $('showChat').onclick = () => show(false, true)
   $('showRaw').onclick = () => show(true, true)
   $('older').onclick = $('past').onclick = () => load(true, true)
-  $('backLive').onclick = $('latest').onclick = $('reload').onclick = () => load(false, true)
+  $('backLive').onclick = $('latest').onclick = () => load(false, true)
+  $('reload').onclick = () => load(false, true, !history)
+  $('skipSurvey').onclick = () => act('skipSurvey')
   $('giveBack').onclick = () => act('release')
   $('retake').onclick = () => act('retake')
   $('dismissMenu').onclick = () => act('dismiss')
@@ -1123,14 +1618,14 @@ export function openSession({
     if (!stopped) updateReadingPosition()
   }
   const resume = () => {
-    if (!history && !document.hidden) void load(false, true)
+    if (!history && !document.hidden) void load(false, true, true)
   }
   document.addEventListener('visibilitychange', resume)
   // iOS can resize only the visual viewport when the keyboard opens.
   const viewport = window.visualViewport
   function fitKeyboard() {
     if (!viewport || stopped || viewport.scale !== 1) return
-    const follow = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 65
+    const follow = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 48
     root.style.height = viewport.height + 'px'
     root.style.top = viewport.offsetTop + 'px'
     if (follow) feed.scrollTop = feed.scrollHeight
@@ -1138,6 +1633,17 @@ export function openSession({
   viewport?.addEventListener('resize', fitKeyboard)
   viewport?.addEventListener('scroll', fitKeyboard)
   fitKeyboard()
+  // A growing draft, attachments and the soft keyboard all resize the feed.
+  // Use its previous height so typing alone cannot detach a pinned reader.
+  let previousHeight = feed.clientHeight
+  const sizeObserver = new ResizeObserver(() => {
+    if (stopped) return
+    const pinned = feed.scrollHeight - feed.scrollTop - previousHeight < 48
+    previousHeight = feed.clientHeight
+    if (pinned && !history) feed.scrollTop = feed.scrollHeight
+    updateReadingPosition()
+  })
+  sizeObserver.observe(feed)
   const timer = setInterval(() => load(), 3000)
   // If the user returns before a send finishes, never offer the same message
   // twice. Restore a draft only after the previous request has settled.
@@ -1175,6 +1681,7 @@ export function openSession({
     renderContext(undefined, true)
     clearTimeout(feedbackTimer)
     clearInterval(timer)
+    sizeObserver.disconnect()
     viewport?.removeEventListener('resize', fitKeyboard)
     viewport?.removeEventListener('scroll', fitKeyboard)
     root.style.removeProperty('height')

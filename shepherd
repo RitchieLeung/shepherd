@@ -1,0 +1,176 @@
+#!/usr/bin/env node
+import { fork } from 'node:child_process'
+import { once } from 'node:events'
+import { lstatSync, mkdirSync, chmodSync, unlinkSync } from 'node:fs'
+import { createServer, request } from 'node:http'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { start, startControl } from './src/server.js'
+import { controlOrigin, issueCode } from './src/control.js'
+import { herdrHelp } from './public/dashboard.js'
+
+const dir = resolve(process.env.SHEPHERD_DIR || join(homedir(), '.shepherd'))
+// This socket lives in a private data directory. A relative name also works
+// when the data directory exceeds the OS limit for Unix socket paths.
+const socketPath = './.shepherd-cli.sock'
+const usage = `Shepherd 牧羊人
+  shepherd start          后台启动独立控制台
+  shepherd start --local  仅使用本地待办和演示，不连接 Herdr
+  shepherd status         查看服务地址和 Herdr 连接状态
+  shepherd pair           为新设备生成一次性配对码
+  shepherd stop           停止本目录下由 CLI 启动的牧羊人`
+
+// Only the local CLI can reach this listener. Never accept a PID, executable,
+// user-supplied socket, or stop request through the browser-facing API.
+async function serve(local) {
+  const origin = controlOrigin(process.env.SHEPHERD_ORIGIN)
+  if (local && origin) throw Error('本地模式不能配置 SHEPHERD_ORIGIN')
+  const manager = createServer()
+  manager.listen(socketPath)
+  await once(manager, 'listening')
+  chmodSync(socketPath, 0o600)
+  try {
+    const port = Number(process.env.PORT || 4317)
+    const web = local ? start(dir, port) : startControl(dir, port)
+    await once(web, 'listening')
+    const url = (origin?.origin ?? 'http://127.0.0.1:' + web.address().port) + '/shepherd/'
+    const state = async () => ({ url, local, herdr: await web.herdrStatus() })
+    let stopping
+    function stop() {
+      if (!stopping) {
+        manager.close()
+        stopping = new Promise((resolve) => web.close(resolve))
+      }
+      return stopping
+    }
+    manager.on('request', async (req, res) => {
+      if (req.method === 'POST' && req.url === '/stop') {
+        await stop()
+        res.end('{}')
+      } else if (req.method === 'GET' && req.url === '/status') {
+        res.end(JSON.stringify(await state()))
+      } else res.writeHead(404).end()
+    })
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, stop)
+    process.send(await state())
+    process.disconnect()
+  } catch (error) {
+    manager.close()
+    throw error
+  }
+}
+
+function running(stop) {
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        socketPath,
+        path: stop ? '/stop' : '/status',
+        method: stop ? 'POST' : 'GET',
+        agent: false,
+        timeout: 10000,
+      },
+      (res) => {
+        let body = ''
+        res.on('data', (part) => (body += part))
+        res.on('error', reject)
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(body))
+          } catch {
+            reject(Error('无法确认牧羊人状态'))
+          }
+        })
+      },
+    )
+    req.on('timeout', () => req.destroy(Error('等待牧羊人响应超时')))
+    req.on('error', (error) => {
+      if (error.code === 'ENOENT') return resolve()
+      if (error.code === 'ECONNREFUSED' && lstatSync(socketPath, { throwIfNoEntry: false })?.isSocket()) {
+        unlinkSync(socketPath)
+        return resolve()
+      }
+      reject(error)
+    })
+    req.end()
+  })
+}
+
+async function launch(local) {
+  const child = fork(import.meta.filename, ['serve', ...(local ? ['--local'] : [])], {
+    detached: true,
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    env: { ...process.env, SHEPHERD_DIR: dir },
+  })
+  const result = await new Promise((resolve, reject) => {
+    child.once('message', resolve)
+    child.once('error', reject)
+    child.once('exit', () => reject(Error('牧羊人启动失败')))
+  })
+  child.unref()
+  if (result.error) throw Error(result.error)
+  return result
+}
+
+function describe({ url, local, herdr }) {
+  console.log('牧羊人运行中  ' + url)
+  if (local) return console.log('演示空间  ' + url + 'demo/')
+  if (herdr.connected)
+    console.log('Herdr 已连接  本机 ' + (herdr.count - herdr.remote) + ' · 远端 ' + herdr.remote)
+  const help = herdrHelp(herdr)
+  if (herdr.issue === 'missing') console.log('未检测到 Herdr。请配对后在「全部 Agent」查看安装选项。')
+  else if (help) console.log(help.title + '。' + help.message)
+  if (!herdr.connected) console.log('待办可照常使用，连接恢复后自动同步。')
+}
+function pair() {
+  console.log('一次性配对码  ' + issueCode(dir) + '  ·  10 分钟内有效')
+}
+async function main() {
+  const [cmd, option, ...extra] = process.argv.slice(2)
+  if (!cmd || ['help', '--help', '-h'].includes(cmd)) return console.log(usage)
+  const worker = cmd === 'serve' && process.send
+  if (
+    (!worker && !['start', 'status', 'stop', 'pair'].includes(cmd)) ||
+    extra.length ||
+    (option !== undefined && (!(worker || cmd === 'start') || option !== '--local'))
+  )
+    throw Error(usage)
+  if (process.platform === 'win32')
+    throw Error('后台命令适用于 macOS 和 Linux。请用 npm start 启动本地看板。')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const info = lstatSync(dir)
+  if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077)
+    throw Error('请用 SHEPHERD_DIR 指定仅当前用户可访问的目录。')
+  process.chdir(dir)
+  const local = option === '--local'
+  if (worker) return serve(local)
+  const current = await running(cmd === 'stop')
+  if (cmd === 'stop') return console.log(current ? '牧羊人已停止，Herdr 会话不受影响。' : '牧羊人未运行。')
+  if (!current && cmd !== 'start') {
+    if (cmd === 'pair') throw Error('牧羊人未运行，请先执行 shepherd start。')
+    return console.log('牧羊人未运行。')
+  }
+  const state = current ?? (await launch(local))
+  if (cmd === 'pair') {
+    if (state.local) throw Error('本地模式不支持配对。')
+    return pair()
+  }
+  describe(state)
+  if (cmd === 'start' && state.local !== local)
+    throw Error('已有其他模式在运行。切换前请先执行 shepherd stop。')
+  if (cmd === 'start' && !state.local) {
+    if (!current && process.stdout.isTTY) pair()
+    console.log('在此电脑上运行 shepherd pair 可生成新码。仅在自己的设备上配对。')
+    if (state.url.startsWith('http://127.0.0.1:'))
+      console.log('当前仅本机可用。手机访问可自行配置 Tailscale Serve 或 Cloudflare Tunnel（自备域名），详见配对页。')
+  }
+}
+main().catch((error) => {
+  const message =
+    error.code === 'EADDRINUSE' ? '端口或服务已被占用，请检查 shepherd status 和 PORT。' : error.message
+  if (process.send) process.send({ error: message }, () => process.exit(1))
+  else {
+    console.error(message)
+    process.exitCode = 1
+  }
+})

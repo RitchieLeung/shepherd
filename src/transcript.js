@@ -1,4 +1,5 @@
 import { labelText } from './previews.js'
+import { emptyComposer } from './herdr-media.js'
 import { terminalMarkers } from '../public/chat-status.js'
 import { DatabaseSync } from 'node:sqlite'
 import { homedir } from 'node:os'
@@ -160,18 +161,25 @@ function verify(messages, row, screen) {
   const start = screenLines.findLastIndex((line) => /^\s*›/.test(line)) + 1
   const turn = screenLines.slice(start).filter((_, i) => !statuses.has(start + i))
   const sample = plain(labelText(last.text))
-  const questionMatches = () => {
-    if (!start) return false
+  const uniqueQuestion = () => {
+    if (!start) return
     const index = messages.findLastIndex((m) => m.role === 'user')
-    if (index < 0) return false
+    if (index < 0) return
     const question = plain(messages[index].text)
     if (
       question.length < 12 ||
       messages.slice(0, index).some((m) => m.role === 'user' && plain(m.text) === question)
     )
-      return false
+      return
+    return messages[index].text
+  }
+  const questionMatches = () => {
+    const question = uniqueQuestion()
+    if (!question) return false
     const first = turn.findIndex((line) => /^\s*•\s/.test(line))
-    return first >= 0 && plain([screenLines[start - 1], ...turn.slice(0, first)].join(' ')) === question
+    return (
+      first >= 0 && plain([screenLines[start - 1], ...turn.slice(0, first)].join(' ')) === plain(question)
+    )
   }
   // Only discard Codex's trailing busy indicator and collapsed command when
   // the entire current question and latest reply are both on screen.
@@ -197,14 +205,30 @@ function verify(messages, row, screen) {
       return withStatuses(messages, screenLines, statuses)
     return
   }
-  const n = Math.min(24, Math.floor(sample.length / 2))
-  const head = sample.slice(0, n),
-    tail = sample.slice(-n)
+  // With a pinned question, Codex can scroll the start of the reply
+  // off screen. Only use the visible suffix if the whole suffix matches,
+  // the submitted question is exact and unique, and the editor is empty.
+  let proof = sample
+  if (
+    start === 1 &&
+    ['idle', 'done'].includes(row.agent_status) &&
+    live.length >= 48 &&
+    live.length < sample.length &&
+    sample.endsWith(live) &&
+    turn.every((line) => !line.trim() || line.startsWith('  ')) &&
+    emptyComposer(screen) &&
+    screenLines[0].startsWith('› ') &&
+    screenLines[0].slice(2) === uniqueQuestion()
+  )
+    proof = live
+  const n = Math.min(24, Math.floor(proof.length / 2))
+  const head = proof.slice(0, n),
+    tail = proof.slice(-n)
   // Require two distinct, ordered spans of the latest answer in the
   // latest turn. Exclude drafts, scrollback, and ambiguous/repeated text.
   if (!live.endsWith(tail) || live.indexOf(head) < 0 || live.indexOf(head) + n > live.length - n) return
   if (live.indexOf(head) !== live.lastIndexOf(head) || live.indexOf(tail) !== live.lastIndexOf(tail)) return
-  if (messages.slice(0, -1).some((m) => plain(labelText(m.text)).includes(sample))) return
+  if (messages.slice(0, -1).some((m) => plain(labelText(m.text)).includes(proof))) return
   if (activity) messages.push({ role: 'activity', text: activity })
   return withStatuses(messages, screenLines, statuses)
 }

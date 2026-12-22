@@ -1,7 +1,7 @@
 import { terminalTables } from './chat-tables.js'
 import { displayAttachments } from './attachments.js'
 import MarkdownIt from './markdown-it.js'
-import { terminalMarkers } from './chat-status.js'
+import { agySurvey, terminalMarkers } from './chat-status.js'
 
 function rendererFor(previews) {
   const md = new MarkdownIt({ html: false, linkify: true, breaks: false, maxNesting: 32 })
@@ -28,6 +28,23 @@ const codexWorking = /^ {0,2}[•·◦] .+ \((?:\d+[hms] ){1,3}[•·] esc to in
 const claudeSummary =
   /^(?:Read \d+ files?|Ran \d+ (?:shell )?commands?|Searched for \d+ patterns?|Listed \d+ director(?:y|ies)|Edited \d+ files?)$/
 const claudeTool = /^(?:Bash|Read|Edit|Write|Update|Glob|Grep|WebFetch|WebSearch|Agent|Task)\(.*\)$/
+
+// In Codex's full-screen layout a scrolled-off question is pinned as
+// ONE physical row, even for multiline input. The next row is arbitrary
+// output, so decide where the prompt ends before parsing any Markdown.
+function codexPromptRows(lines, markers, echoedRows) {
+  if (!/^› \S/.test(lines[0])) return 0
+  if (Number.isInteger(echoedRows) && echoedRows > 0 && echoedRows <= lines.length) return echoedRows
+  for (let i = 1; i < lines.length; i++) {
+    if (markers.literal.has(i)) continue
+    if (/^›/.test(lines[i]) || codexWorking.test(lines[i])) break
+    if (markers.statuses.has(i)) continue
+    // A real answer marker in this turn can follow a multiline paste.
+    // An indented list item, a status row or a later turn cannot.
+    if (/^[•●] /.test(lines[i])) return 0
+  }
+  return 1
+}
 
 // agy can answer directly without a ●. Its first paragraph then follows
 // a blank row, with the same indentation as a wrapped prompt. Prefer an
@@ -98,13 +115,15 @@ export function renderMarkdown(text, terminal = false, previews) {
   return renderer.render(terminal ? terminalTables(text) : text)
 }
 
-export function screenMessages(screen, agent = 'Codex') {
+export function screenMessages(screen, agent = 'Codex', echoedRows) {
   const agy = agent === 'Antigravity'
   const claude = agent === 'Claude Code'
   let agyWorking = false
   const messages = []
   const lines = screen.replaceAll('\r', '').trimEnd().split('\n')
-  if (
+  const survey = agy && agySurvey(lines)
+  if (survey) lines.splice(survey.start)
+  else if (
     agy &&
     lines.at(-2)?.startsWith('\uee9c ') &&
     lines.at(-1)?.startsWith('Context ') &&
@@ -118,7 +137,7 @@ export function screenMessages(screen, agent = 'Codex') {
   }
   if (claude) prepareClaudeScreen(lines, messages)
   const lastPrompt = lines.findLastIndex((line) => /^\s*›/.test(line))
-  if (
+  const hasEditor =
     !agy &&
     !claude &&
     lastPrompt !== -1 &&
@@ -127,8 +146,7 @@ export function screenMessages(screen, agent = 'Codex') {
       lines[lastPrompt],
     ) ||
       /for shortcuts|Context .*used|for agents/.test(lines.slice(lastPrompt + 1).join('\n')))
-  )
-    lines.splice(lastPrompt)
+  if (hasEditor) lines.splice(lastPrompt)
   let role = 'assistant',
     body = []
   const end = () => {
@@ -136,7 +154,19 @@ export function screenMessages(screen, agent = 'Codex') {
     if (text) messages.push({ role, text })
     body = []
   }
-  const markers = terminalMarkers(lines, agent, agyWorking)
+  let markers = terminalMarkers(lines, agent, agyWorking)
+  if (agent === 'Codex' && hasEditor) {
+    const count = codexPromptRows(lines, markers, echoedRows)
+    if (count) {
+      const prompt = lines
+        .splice(0, count)
+        .map((l) => l.slice(2))
+        .join('\n')
+        .trim()
+      messages.push({ role: 'user', text: prompt })
+      markers = terminalMarkers(lines, agent)
+    }
+  }
   let directReply
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]
@@ -153,6 +183,19 @@ export function screenMessages(screen, agent = 'Codex') {
       continue
     }
     let line = raw
+    // A native async question and its response are separate transcript
+    // entries, even if the previous entry is a user message or a tool.
+    if (agent === 'Codex' && /^\? \S/.test(line)) {
+      end()
+      role = 'assistant'
+      body.push(line.slice(2))
+      continue
+    }
+    if (agent === 'Codex' && /^↪ Re: \S/.test(line) && !lines[i + 1]?.trim() && /^  \S/.test(lines[i + 2])) {
+      end()
+      role = 'user'
+      continue
+    }
     if (/^\s{8,}[^·]+ · ↓ [^·]+ · [^·]+$/u.test(line)) continue
     if (/^\s*(?:>_ OpenAI Codex|Tip: |[─━]{4,}\s*$)/i.test(line)) continue
     if (
@@ -170,12 +213,6 @@ export function screenMessages(screen, agent = 'Codex') {
       continue
     }
     if (role === 'user' && i === directReply) {
-      end()
-      role = 'assistant'
-    }
-    // The CLI can pin the last user prompt to the top of the viewport
-    // when the beginning of the reply has scrolled off screen.
-    if (!messages.length && body.length === 1 && role === 'user' && /^  #{1,6} /.test(line)) {
       end()
       role = 'assistant'
     }
@@ -211,6 +248,10 @@ export function screenMessages(screen, agent = 'Codex') {
       continue
     }
     const marker = agy ? line.match(/^([>○●▸])\s+(.*)/) : line.match(/^\s{0,2}([›❯•●])\s+(.*)/)
+    if (agent === 'Codex' && role === 'user' && marker && line.startsWith('  ')) {
+      body.push(line.slice(2))
+      continue
+    }
     if (marker) {
       end()
       line = marker[2]
@@ -232,17 +273,51 @@ export function screenMessages(screen, agent = 'Codex') {
   return messages
 }
 
+// Keep unchanged rows mounted during polling and history prepends. The key
+// includes preview URLs and the source format, which affect link rendering.
+const rowKeys = new WeakMap()
+
+// Streaming can extend a single Markdown reply. Leave its completed blocks
+// in place so a range selection or horizontal scroll survives the next token.
+function updateArticle(article, incoming) {
+  let current = article.firstChild
+  while (current && current.isEqualNode(incoming.firstChild)) {
+    // A copy button closes over its code block. Replace the pair together.
+    if (
+      current.classList?.contains('code-head') &&
+      !current.nextSibling.isEqualNode(incoming.firstChild.nextSibling)
+    )
+      break
+    current = current.nextSibling
+    incoming.firstChild.remove()
+  }
+  while (current) {
+    const next = current.nextSibling
+    current.remove()
+    current = next
+  }
+  article.append(...incoming.childNodes)
+  incoming.remove()
+}
+
 export function paintChat(box, snapshot, { icon, esc, notify, agent }) {
-  const source = snapshot.messages || screenMessages(snapshot.text, agent)
-  // Preserve an open recap when the live terminal repaints below it.
-  const expanded = new Set(
-    Array.from(box.querySelectorAll('.chat-recap[open] .recap-preview'), (el) => el.textContent),
-  )
+  const source = snapshot.messages || screenMessages(snapshot.text, agent, snapshot.echoedRows)
+  const available = new Map()
+  for (const node of box.childNodes) {
+    const key = rowKeys.get(node)
+    if (!available.has(key)) available.set(key, [])
+    available.get(key).push(node)
+  }
   const parts = []
+  const rows = []
   for (const m of source) {
+    const key = JSON.stringify([!!snapshot.messages, m])
+    const node = available.get(key)?.shift()
+    rows.push({ key, node })
+    if (node) continue
     if (m.role === 'recap') {
       parts.push(
-        `<details class="chat-recap"${expanded.has(m.text) ? ' open' : ''}>
+        `<details class="chat-recap">
           <summary>${icon('file-text', 15)}<span>会话摘要</span>
             <span class="recap-preview" aria-hidden="true">${esc(m.text)}</span>
             ${icon('chevron-right', 15)}
@@ -297,21 +372,27 @@ export function paintChat(box, snapshot, { icon, esc, notify, agent }) {
       )
     }
   }
-  box.innerHTML = parts.join('') || '<div class="chat-empty">对话内容将在这里显示</div>'
-  for (const recap of box.querySelectorAll('.chat-recap')) {
+  if (!rows.length) {
+    const changed = !box.querySelector('.chat-empty')
+    box.innerHTML = '<div class="chat-empty">对话内容将在这里显示</div>'
+    return changed
+  }
+  const fresh = document.createElement('div')
+  fresh.innerHTML = parts.join('')
+  for (const recap of fresh.querySelectorAll('.chat-recap')) {
     let wasOpen = recap.open
     recap.ontoggle = () => {
       if (recap.open && !wasOpen) recap.scrollIntoView({ block: 'nearest' })
       wasOpen = recap.open
     }
   }
-  for (const table of box.querySelectorAll('table')) {
+  for (const table of fresh.querySelectorAll('table')) {
     const wrap = document.createElement('div')
     wrap.className = snapshot.messages ? 'tablewrap' : 'tablewrap terminal-table'
     table.replaceWith(wrap)
     wrap.append(table)
   }
-  for (const code of box.querySelectorAll('pre > code')) {
+  for (const code of fresh.querySelectorAll('pre > code')) {
     const pre = code.parentElement
     const bar = document.createElement('div')
     bar.className = 'code-head'
@@ -331,4 +412,26 @@ export function paintChat(box, snapshot, { icon, esc, notify, agent }) {
     bar.append(copy)
     pre.before(bar)
   }
+  const unused = new Set(Array.from(available.values()).flat())
+  let next = box.firstChild
+  for (const { key, node } of rows) {
+    let row = node || fresh.firstElementChild
+    if (!node && unused.has(next) && next.tagName === 'ARTICLE' && row.tagName === 'ARTICLE') {
+      updateArticle(next, row)
+      unused.delete(next)
+      row = next
+    }
+    if (!node) rowKeys.set(row, key)
+    // Remove clipped terminal rows before inserting. Moving a still-visible
+    // node to a different position with insertBefore would clear selection.
+    while (unused.has(next)) {
+      const old = next
+      next = next.nextSibling
+      old.remove()
+    }
+    if (row !== next) box.insertBefore(row, next)
+    next = row.nextSibling
+  }
+  for (const old of unused) old.remove()
+  return parts.length > 0
 }

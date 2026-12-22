@@ -6,6 +6,7 @@ import { contextReader } from './herdr-context.js'
 import { sessionManager } from './herdr-manage.js'
 import { sessionAccess } from './herdr-session.js'
 import { exchange } from './herdr-socket.js'
+import { connectionIssue } from './herdr-health.js'
 
 const tag = (parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24)
 export const isHerdr = (session) => typeof session === 'string' && session.startsWith('herdr:')
@@ -129,6 +130,7 @@ export function coreRows(terminals) {
         rows: t.rows,
         reported: t.reported === true,
         report: known && report?.app ? known : undefined,
+        reportKind: report?.kind,
         foreground: t.foreground?.name,
         agent_session:
           known &&
@@ -359,7 +361,13 @@ export function connectHerdr(board, config) {
     queued = false,
     closed = false
   const lifetime = new AbortController()
-  const status = { connected: false, count: 0, remote: 0, source: core ? 'desktop' : 'tui' }
+  const status = {
+    connected: false,
+    count: 0,
+    remote: 0,
+    source: core ? 'desktop' : 'tui',
+    issue: 'checking',
+  }
   let routes = new Map()
   const withSessions = core && config.sessions === true
   const terminals = async () =>
@@ -412,16 +420,17 @@ export function connectHerdr(board, config) {
       schedule(80)
     }
   }
-  function offline() {
+  function offline(error) {
     stream?.abort()
     stream = undefined
     key = undefined
     routes.clear()
     if (status.connected) mirror.disconnect()
+    status.issue = connectionIssue(error?.code, path, core)
     status.connected = false
     status.count = 0
     status.remote = 0
-    schedule(2000)
+    schedule(status.issue === 'missing' ? 10000 : 2000)
   }
   function subscribe(ids) {
     const next = core ? 'core' : JSON.stringify(ids)
@@ -439,8 +448,8 @@ export function connectHerdr(board, config) {
       signal,
       onReady: changed,
       onEvent: changed,
-    }).catch(() => {
-      if (!signal.aborted && !closed) offline()
+    }).catch((error) => {
+      if (!signal.aborted && !closed) offline(error)
     })
   }
   async function refresh() {
@@ -470,18 +479,26 @@ export function connectHerdr(board, config) {
         .sort()
       status.count = ids.length
       status.connected = true
+      delete status.issue
       subscribe(ids)
       schedule(queued ? 80 : 5000)
-    } catch {
-      if (!closed) offline()
+    } catch (error) {
+      if (!closed) offline(error)
     } finally {
       busy = false
     }
   }
   mirror.disconnect()
-  void refresh()
+  const initial = refresh()
   return {
     status,
+    initial,
+    retry: async () => {
+      if (!closed && !status.connected && !busy) {
+        clearTimeout(timer)
+        await refresh()
+      }
+    },
     sessions,
     context: context?.read,
     manager,

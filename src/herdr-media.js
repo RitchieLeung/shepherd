@@ -1,6 +1,8 @@
 import { createConnection } from 'node:net'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
+import { width } from '../public/chat-tables.js'
+import { agySurvey } from '../public/chat-status.js'
 import { documentName } from '../public/attachments.js'
 import { check, InputError } from './board.js'
 
@@ -149,6 +151,49 @@ export async function withViewer(path, signal, row, verify, callback) {
   }
 }
 const compact = (s) => s.normalize('NFC').replace(/\s+/g, '')
+// terminal.read drops trailing spaces and shows soft wraps as new rows.
+// Reassemble wraps, but never join two logical lines of the submitted text.
+function sameLines(body, expected, codex = false) {
+  const normalize = codex ? compact : (s) => s.normalize('NFC').replace(/ +$/, '')
+  const rows = body.split('\n').map(normalize)
+  let i = 0
+  for (const line of expected.split('\n')) {
+    const target = normalize(line)
+    let value = rows[i++]
+    if (value === undefined) return false
+    while (value !== target) {
+      if (!value || !target.startsWith(value) || i >= rows.length) return false
+      const next = rows[i++]
+      if (!next) return false
+      // A wrap on a word boundary can hide spaces at the right margin.
+      if (!codex && !target.startsWith(next, value.length))
+        value += target.slice(value.length).match(/^ */)[0]
+      value += next
+    }
+  }
+  return i === rows.length
+}
+
+// Only the same submitInput call can supply earlier verified editor rows.
+// Require an unchanged overlap before trusting a scroll counter. The last
+// row can be extended or rewrapped by the next batch.
+function checkedEcho(input, expected, proof) {
+  const visible = input.body.split('\n')
+  const n = input.hidden || 0
+  const prior = proof?.rows || []
+  if (n) {
+    if (!proof || n < proof.hidden || n >= prior.length - 1) return false
+    if (prior.slice(n, -1).some((line, i) => line !== visible[i])) return false
+  }
+  const rows = prior.slice(0, n).concat(visible)
+  if (!sameLines(rows.join('\n'), expected)) return false
+  if (proof) {
+    proof.rows = rows
+    proof.hidden = n
+  }
+  return true
+}
+
 // The input may wrap. Keep the full body and compare the model footer
 // against the one on the reviewed, empty screen (excluding keyboard help).
 export const activityHint = (s) => /^\s*New activity · Earlier messages available\. +esc latest\s*$/.test(s)
@@ -200,12 +245,20 @@ export function stableScreen(text, agent) {
   const stable = lines.join('\n')
   return emptyComposer(stable) ? stable : text
 }
+// A token estimate may repaint during bracketed paste, even on a done turn.
+function stableUsage(footer) {
+  return footer.replace(/( · Context )(?:100|[1-9]?\d)%(?= (?:used|left)(?: · |$))/gi, '$1%')
+}
 export function matchesComposer(original, text, expected, working = false) {
   const before = composer(original, working),
     after = composer(text, working)
-  if (!before || !after || before.footer !== after.footer) return false
-  return expected.startsWith('/') ? after.body === expected : compact(after.body) === compact(expected)
+  if (!before || !after) return false
+  if (expected.startsWith('/')) return before.footer === after.footer && after.body === expected
+  return stableUsage(before.footer) === stableUsage(after.footer) && sameLines(after.body, expected, true)
 }
+const stableClaudeUsage = (footer) =>
+  footer.replace(/^(  Context +)[█░▓▒▏▎▍▌▋▊▉]+ +(?:100|[1-9]?\d)%$/gm, '$1%')
+
 // An idle Claude prompt uses a non-breaking space after ❯. Its keyboard
 // help can disappear after typing, but a custom status line must not change.
 function claudeComposer(text, cols, pasted = false, working = false) {
@@ -214,13 +267,21 @@ function claudeComposer(text, cols, pasted = false, working = false) {
   const lines = text.trimEnd().split('\n')
   const bottom = lines.lastIndexOf(rule)
   if (bottom < 2 || lines.length - bottom > 5) return
-  const top = lines.lastIndexOf(rule, bottom - 1)
+  const scrolled = /^─── ↑ ([1-9]\d{0,3}) more ─+$/
+  const top = lines.findLastIndex(
+    (line, i) => i < bottom && (line === rule || (pasted && line.length === cols && scrolled.test(line))),
+  )
   if (top < 0 || top + 1 >= bottom) return
+  const hidden = Number(lines[top].match(scrolled)?.[1] || 0)
   const [first, ...rest] = lines.slice(top + 1, bottom)
-  if (!/^❯[ \u00a0]/.test(first) || rest.some((l) => l && !l.startsWith('  '))) return
+  if (
+    (hidden ? first && !first.startsWith('  ') : !/^❯[ \u00a0]/.test(first)) ||
+    rest.some((l) => l && !l.startsWith('  '))
+  )
+    return
   const footer = lines.slice(bottom + 1)
   if (working && footer.length) {
-    for (const [i, l] of footer.entries()) footer[i] = l.replace(/^(  Context +)[█░▓▒▏▎▍▌▋▊▉]+ +\d+%$/, '$1%')
+    for (const [i, l] of footer.entries()) footer[i] = stableClaudeUsage(l)
     const last = footer.at(-1)
     if (/^\s+esc to interrupt(?: · ← for agents)?$/.test(last))
       footer[footer.length - 1] = '  ? for shortcuts'
@@ -243,12 +304,12 @@ function claudeComposer(text, cols, pasted = false, working = false) {
     lines.slice(0, top).some((l) => /^\s*⎿\s+Queued · ctrl\+enter to send now$/.test(l))
   )
     body = ''
-  return { body, footer: footer.join('\n') }
+  return { body, hidden, footer: footer.join('\n') }
 }
 export function emptyClaudeComposer(text, cols, working = false) {
   return claudeComposer(text, cols, false, working)?.body === ''
 }
-export function matchesClaudeComposer(original, text, expected, cols, working = false) {
+export function matchesClaudeComposer(original, text, expected, cols, working = false, proof) {
   const before = claudeComposer(original, cols, false, working),
     after = claudeComposer(text, cols, true, working)
   // Claude may offer /autocompact next to /compact. Only accept the selected
@@ -261,13 +322,14 @@ export function matchesClaudeComposer(original, text, expected, cols, working = 
     if (selected.length !== 1 || !/^\s+❯ \/compact\s+Free up context by summarizing\b/.test(selected[0]))
       return false
   }
-  const unwrap = (s) => s.normalize('NFC').replaceAll('\n', '')
   return (
     before?.body === '' &&
     !!after &&
-    before.footer === after.footer &&
     !!expected &&
-    unwrap(after.body) === unwrap(expected)
+    (expected.startsWith('/')
+      ? before.footer === after.footer
+      : stableClaudeUsage(before.footer) === stableClaudeUsage(after.footer)) &&
+    checkedEcho(after, expected, proof)
   )
 }
 // Antigravity 1.6 keeps the composer between two full-width rules.
@@ -325,7 +387,9 @@ export function emptyAgyComposer(text, cols) {
 }
 export function modelLabel(text, row) {
   const agy = row.agent === 'Antigravity'
-  const input = agy ? agyComposer(text, row.cols) : row.agent === 'Codex' && composer(text)
+  const input = agy
+    ? agyComposer(text, row.cols) || agySurvey(text.trimEnd().split('\n'))
+    : row.agent === 'Codex' && composer(text)
   if (!input) return
   const label = input.footer
     .trim()
@@ -334,11 +398,14 @@ export function modelLabel(text, row) {
     .trim()
   if (/^[\p{L}\d][\p{L}\d ._()+-]{0,64}$/u.test(label)) return label
 }
-export function matchesAgyComposer(original, text, expected, cols, count = 0) {
+export function matchesAgyComposer(original, text, expected, cols, count = 0, proof) {
   const before = agyComposer(original, cols),
     after = agyComposer(text, cols)
-  // Soft wraps and explicit line breaks look alike in terminal.read.
-  const unwrap = (value) => value.normalize('NFC').replaceAll('\n', '')
+  const scroll = after?.body.match(/^↑ ([1-9]\d{0,3}) more lines\n/)
+  if (scroll) {
+    after.hidden = Number(scroll[1])
+    after.body = after.body.slice(scroll[0].length)
+  }
   return (
     !!before &&
     !before.count &&
@@ -348,10 +415,35 @@ export function matchesAgyComposer(original, text, expected, cols, count = 0) {
     (expected === '/model' || expected === '/effort'
       ? after.body === expected
       : expected
-        ? unwrap(after.body) === unwrap(expected)
+        ? checkedEcho(after, expected, proof)
         : agyPlaceholder(after.body))
   )
 }
+// Delayed echo recovery is intentionally stricter than a live paste:
+// no scroll history, attachment placeholders, slash commands or inferred wraps.
+export function recoveryEditor(screen, row, pasted = false) {
+  const input =
+    row.agent === 'Codex'
+      ? composer(screen)
+      : row.agent === 'Antigravity'
+        ? agyComposer(screen, row.cols)
+        : row.agent === 'Claude Code'
+          ? claudeComposer(screen, row.cols, pasted)
+          : undefined
+  if (!input || input.hidden || input.count) return
+  if (row.agent === 'Claude Code') input.footer = stableClaudeUsage(input.footer)
+  if (row.agent === 'Codex') {
+    input.footer = stableUsage(input.footer)
+    input.body = input.body.replace(/\n  /g, '\n')
+  }
+  if (
+    pasted &&
+    (!input.body || /^(?:[!/]|↑ \d+ more lines)|\[(?:Pasted (?:text|Content)|Image #)/im.test(input.body))
+  )
+    return
+  return input
+}
+
 // Agy puts its highlighted built-in command below the editor. Only
 // accept a single exact command with no text or attachments alongside it.
 const agyHints = new Map([
@@ -508,14 +600,60 @@ async function agyQueueMode(write, current, original, cols, signal) {
   await waitFor((s) => emptyAgyComposer(s, cols) && matchesAgyComposer(original, s, '', cols))
   return mode
 }
-export async function submitInput({ path, signal, row, paths, text, verify, current, escape, delivery }) {
+// Native editors collapse large bracketed pastes into opaque labels.
+// Keep the content visible and verify the complete editor before one Return.
+// agy strips terminal newlines from each paste, so carry them to the next one.
+export function pasteBatches(text, row, images = 0) {
+  if (!text || text.startsWith('/')) return [[text]]
+  const available = row.rows - 5 - (images ? 1 : 0)
+  const columns = Math.max(1, row.cols - 4)
+  const height = (value) =>
+    value.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(width(line) / columns)), 0)
+  const tooLong = '终端放不下完整消息，尚未写入输入框。请缩短正文或改用附件。'
+  check(height(text) <= available, tooLong, 422)
+  const batches = [[]]
+  // agy shows half the terminal, Claude reserves additional rows for status.
+  const window =
+    row.agent === 'Codex'
+      ? available
+      : Math.max(3, Math.floor(row.rows / 2) - (row.agent === 'Claude Code' ? 8 : 3))
+  const maxBreaks = Math.min(window - 1, row.agent === 'Claude Code' ? 2 : 6)
+  const maxChars = Math.min(768, Math.max(8, Math.floor((columns * (window - 1)) / 2)))
+  let used = 0
+  for (let start = 0; start < text.length; ) {
+    let end = start,
+      breaks = 0
+    for (let i = start; i < text.length; ) {
+      const next = i + (text.codePointAt(i) > 0xffff ? 2 : 1)
+      if (next - start > maxChars || (text[i] === '\n' && ++breaks > maxBreaks)) break
+      if (text[i] !== '\n' || row.agent !== 'Antigravity') end = next
+      i = next
+    }
+    check(end > start, '连续空行过多，尚未写入。请减少空行或改用附件。', 422)
+    const part = text.slice(start, end)
+    // A standalone image path would make the CLI read a file as media.
+    check(
+      !/\.(?:png|jpe?g|webp|bmp|gif|tiff?)['"]?$/i.test(part.trim()) || (start === 0 && end === text.length),
+      '分段后可能被识别为图片路径，尚未写入。请调整正文或改用附件。',
+      422,
+    )
+    const size = height(part)
+    check(size <= window, tooLong, 422)
+    if (used + size > window) {
+      batches.push([])
+      used = 0
+    }
+    batches.at(-1).push(part)
+    used += size
+    start = end
+  }
+  return batches
+}
+
+export async function submitInput({ path, signal, row, paths, text, verify, current, delivery, unverified }) {
+  const batches = pasteBatches(text, row, paths.length)
   return withViewer(path, signal, row, verify, async (write) => {
     const screen = await current(true)
-    if (escape) {
-      write('\x1b')
-      await delay(160, undefined, { signal })
-      return
-    }
     const working = !!delivery
     const agy = row.agent === 'Antigravity'
     const claude = row.agent === 'Claude Code'
@@ -534,29 +672,41 @@ export async function submitInput({ path, signal, row, paths, text, verify, curr
       const latest = agy ? await current(true) : screen
       await recallPending(write, current, latest, row, signal)
     }
+    const proof = {}
     let expected = ''
-    async function paste(value, display, count = 0) {
-      write('\x1b[200~' + value + '\x1b[201~')
+    async function paste(values, display, count = 0) {
+      for (const value of values) write('\x1b[200~' + value + '\x1b[201~')
       expected += display
-      for (let i = 0; i < 12; i++) {
-        await delay(i === 0 ? 230 : 150, undefined, { signal })
-        const next = await current(false)
+      // Read again on a slow relay. Never paste the same chunk twice.
+      const finalText = !working && !paths.length && !text.startsWith('/') && expected === text
+      const deadline = performance.now() + (finalText ? (row.remote ? 5000 : 3200) : 1880)
+      for (let i = 0; ; i++) {
+        await delay(i === 0 ? 180 : i < 9 ? 150 : 350, undefined, { signal })
+        let next
+        try {
+          next = await current(false)
+        } catch (error) {
+          if (finalText) unverified?.()
+          throw error
+        }
         if (
           claude
-            ? matchesClaudeComposer(screen, next, expected, row.cols, working)
+            ? matchesClaudeComposer(screen, next, expected, row.cols, working, proof)
             : agy
               ? text.startsWith('/')
                 ? matchesAgyCommand(screen, next, text, row.cols)
-                : matchesAgyComposer(screen, next, expected, row.cols, count)
+                : matchesAgyComposer(screen, next, expected, row.cols, count, proof)
               : matchesComposer(screen, next, expected, working)
         )
           return
+        if (performance.now() >= deadline) break
       }
+      if (finalText) unverified?.()
       throw new InputError('未能核对输入内容，未按下回车，请检查原终端草稿', 409)
     }
     for (const [i, p] of paths.entries())
-      await paste(p, agy ? '' : (claude && i ? ' ' : '') + '[Image #' + (i + 1) + ']', i + 1)
-    if (text) await paste(text, text, paths.length)
+      await paste([p], agy ? '' : (claude && i ? ' ' : '') + '[Image #' + (i + 1) + ']', i + 1)
+    if (text) for (const parts of batches) await paste(parts, parts.join(''), paths.length)
     write(key)
     if (!working) return delay(550, undefined, { signal })
     // A running turn is not a receipt. Check the editor after one keypress

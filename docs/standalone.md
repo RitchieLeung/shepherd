@@ -34,11 +34,11 @@ npm run start:herdr
 - **未读** 表示发现一轮工作结束。连续完成多轮会合并提醒，可在「事件流」回看。在只读模式下，核对结果后处理会话的关联待办。
 - **正在工作** 和 **空闲** 反映当前执行状态。首次发现的空闲终端不会生成待办。断线会保留未结事项，服务会自动重连。
 
-独立服务只订阅事件、查询终端清单和状态，不读取终端正文、不发送按键，也不主动发起 SSH 连接。需要回复时回到 Herdr，或另行配置[可选的 DSH Web 集成](dsh.md)。
+只读模式仅订阅事件、查询终端清单和状态，不读取终端正文、不发送按键，也不主动发起 SSH 连接。要查看历史或回复，换用[独立控制台](control.md)，也可以选择 [DSH Web 集成](dsh.md)。
 
 ### 连接不上时
 
-桌面版默认使用 `$HOME/.local/state/herdr-core/default/default.sock`。若 Core 使用其他路径，请指定本机 Unix Socket 的绝对路径。旧版 Herdr TUI 使用不同协议，两者同时配置时优先连接桌面版。
+桌面版优先使用 `SHEPHERD_HERDR_CORE_SOCKET`，其次为 `HC_SOCKET`。未指定时按 [Herdr Core 的端点规则](https://github.com/herdrdev/herdr-core/blob/master/docs/security.md#state-and-endpoints)使用当前 `HC_SESSION`（默认 `default`）和 `XDG_RUNTIME_DIR`、用户运行目录或状态目录。macOS 常见路径是 `$HOME/.local/state/herdr-core/default/default.sock`。若在 Core 配置文件里自定义了路径，请显式指定本机 Unix Socket 的绝对路径。旧版 Herdr TUI 使用不同协议，两者同时配置时优先连接桌面版。
 
 ```sh
 # Herdr Desktop，替换为自己的路径
@@ -52,7 +52,7 @@ SHEPHERD_HERDR_SOCKET="$HOME/.config/herdr/herdr.sock" npm start
 
 ## 端口和数据
 
-- 默认只监听 `127.0.0.1:4317`。端口被占用时可用 `PORT=4318 npm start`，然后打开终端打印的新地址。服务没有登录校验，同机进程可能访问它，请勿将此端口转发到公网。
+- 默认只监听 `127.0.0.1:4317`。端口被占用时可用 `PORT=4318 npm start`，然后打开终端打印的新地址。`npm start` 和 `npm run start:herdr` 没有登录校验，同机进程可能访问它，请勿将这些入口转发到公网。
 - 默认写入项目下的 `.data/`。可用 `SHEPHERD_DIR` 指定私有目录。使用事件导入时，启动服务和执行 `capture` 的终端要指向同一目录。
 - SQLite 保存待办、导入的可见文本和处理记录，未额外加密。请保护目录权限。备份时先停止服务和事件导入，再复制整个数据目录。
 - 事件流和已处理记录每页 100 条，会话详情读取最近 100 条关联消息。每条待办保留自己的处理记录。

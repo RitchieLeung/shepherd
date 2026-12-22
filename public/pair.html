@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="theme-color" content="#f8f8fc" />
+    <title>设备配对 · Shepherd 牧羊人</title>
+    <link rel="icon" href="logo.svg" />
+    <link rel="stylesheet" href="pair.css" />
+    <script type="module" src="pair.js"></script>
+  </head>
+  <body>
+    <main>
+      <header><img src="logo.svg" width="36" height="36" alt="" />Shepherd</header>
+      <form method="post" action="api/pair">
+        <h1>配对这台设备</h1>
+        <p>输入启动终端显示的配对码，即可查看和操作 Herdr 会话。请仅在自己的设备上配对。</p>
+        <label for="code">一次性配对码 <span>10 分钟内有效</span></label>
+        <input
+          id="code"
+          required
+          type="text"
+          maxlength="32"
+          placeholder="XXXX-XXXX-XXXX"
+          autocomplete="one-time-code"
+          autocorrect="off"
+          autocapitalize="characters"
+          spellcheck="false"
+        />
+        <p role="alert"></p>
+        <button type="submit">进入工作台</button>
+        <details>
+          <summary>如何获取新配对码？</summary>
+          <p>
+            在运行牧羊人的电脑上执行 <code>shepherd pair</code>。从源码启动时用
+            <code>./shepherd pair</code>，通过 npm 启动时用 <code>npm run pair</code>。新码会替换旧码。
+          </p>
+        </details>
+        <details>
+          <summary>如何用手机访问？</summary>
+          <p>用手机打开已配置的 HTTPS 地址，再输入配对码。默认的本机地址仅限电脑访问。</p>
+          <p><strong>Tailscale Serve</strong> · 手机和电脑加入同一 Tailscale 私网，使用自己的 .ts.net 域名。</p>
+          <p>
+            <strong>Cloudflare Tunnel</strong> · 自备域名，先用 Access 限制访问。Cloudflare 能看到解密后的会话内容。
+          </p>
+          <p>请自行搭建入口，按安装目录中 docs/control.md 的「手机访问」设置 SHEPHERD_ORIGIN。</p>
+        </details>
+        <noscript>请启用 JavaScript 后再配对。</noscript>
+      </form>
+    </main>
+  </body>
+</html>

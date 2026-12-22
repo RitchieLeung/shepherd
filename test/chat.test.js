@@ -1,6 +1,39 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { survey } from './agy-prompt.js'
 import { readFileSync } from 'node:fs'
+test('a Codex async question and its reply do not continue the preceding user prompt', async () => {
+  const { screenMessages } = await import('../public/chat.js')
+  const sample = [
+    '› 请验证改动。',
+    '',
+    '',
+    '? 使用哪个环境？',
+    '',
+    '  • 本地',
+    '  • 测试环境',
+    '',
+    '• 我先检查文件。',
+    '',
+    '↪ Re: 使用哪个环境？',
+    '',
+    '  测试环境',
+    '',
+    '• 已收到。',
+    '› Ask Codex to do anything',
+  ]
+  assert.deepEqual(screenMessages(sample.join('\n')), [
+    { role: 'user', text: '请验证改动。' },
+    { role: 'assistant', text: '使用哪个环境？\n\n- 本地\n- 测试环境' },
+    { role: 'assistant', text: '我先检查文件。' },
+    { role: 'user', text: '测试环境' },
+    { role: 'assistant', text: '已收到。' },
+  ])
+  assert.equal(
+    screenMessages('› 问题\n  ? 输入提示\n  ↪ Re: 示例\n• 答案')[0].text,
+    '问题\n? 输入提示\n↪ Re: 示例',
+  )
+})
 test('a wrapped Codex screen becomes messages, with activity folded and terminal chrome removed', async () => {
   const { screenMessages } = await import('../public/chat.js')
   const rows = screenMessages(
@@ -780,4 +813,30 @@ test('busy CLI queues render as pending messages, separate from tools and editor
     { role: 'status', kind: 'queued', text: '已排队' },
   ])
   assert.equal(screenMessages('▸ 检查文档', 'Antigravity')[0].role, 'activity')
+})
+
+test('agy excludes the bottom CLI survey and its status bars, preserving the preceding answer and quoted examples', async () => {
+  const { screenMessages } = await import('../public/chat.js')
+  assert.deepEqual(screenMessages(survey, 'Antigravity'), [
+    { role: 'user', text: '帮忙检查改动。' },
+    { role: 'assistant', text: '已完成检查，请确认下一步。' },
+  ])
+  for (const sample of [
+    survey + '\n> 查看刚才的评价',
+    survey.replace('[0] Skip', '[0] Send'),
+    survey.split('\n').slice(0, -2).join('\n'),
+  ]) {
+    assert.match(
+      screenMessages(sample, 'Antigravity')
+        .map((m) => m.text)
+        .join('\n'),
+      /CLI experience/,
+    )
+  }
+  assert.match(
+    screenMessages(survey, 'Codex')
+      .map((m) => m.text)
+      .join('\n'),
+    /CLI experience/,
+  )
 })

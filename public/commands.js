@@ -7,6 +7,7 @@ export const commands = [
   ['review', '审查代码改动', true],
   ['compact', '压缩当前对话上下文'],
   ['model', '查看模型与推理设置'],
+  ['permissions', '调整当前会话权限'],
   ['mcp', '列出 MCP 工具'],
   ['skills', '查看可用技能'],
   ['ps', '查看后台终端'],

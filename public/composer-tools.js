@@ -96,6 +96,7 @@ export function composerTools({ root, agent, icon, esc, chooseFile, change, clos
       } else if (menu?.kind === 'permissions') {
         panel.innerHTML =
           header('会话权限', false) +
+          (menu.items.some((item) => item.current) ? '' : '<p>Codex 未标明当前权限，选择后需确认。</p>') +
           '<div class="permission-list">' +
           menu.items
             .map(({ name, current }) => {

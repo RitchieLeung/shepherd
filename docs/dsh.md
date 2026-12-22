@@ -1,11 +1,11 @@
 # 可选集成 · DSH Web
 
-如果已经部署了 DSH Web，可以把 Shepherd 挂到同一站点，复用登录和 owner 权限，在手机上[查看、回复和管理 Herdr 会话](sessions.md)。只需要本地待办或观察会话状态时，直接[独立运行](standalone.md)即可。
+如果已经部署了 DSH Web，可以把 Shepherd 挂到同一站点，复用登录和 owner 权限，在手机上[查看、回复和管理 Herdr 会话](sessions.md)。也可以使用[独立控制台](control.md)配对手机，或[只读同步状态](standalone.md#接入-herdr)。
 
 ## 安装插件
 
 1. 从 [GitHub Releases](https://github.com/RitchieLeung/shepherd/releases/latest) 下载 `dsh-plugin-shepherd-<版本>.tgz`，或在源码目录执行 `npm pack`。
-2. 把插件装到 DSH Web profile 能解析依赖的目录。使用 npm 的测试环境可以执行 `npm install /absolute/path/dsh-plugin-shepherd-0.6.24.tgz`，将路径和版本换成实际下载的文件。
+2. 把插件装到 DSH Web profile 能解析依赖的目录。使用 npm 的测试环境可以执行 `npm install /absolute/path/dsh-plugin-shepherd-0.7.12.tgz`，将路径和版本换成实际下载的文件。
 3. 在 Web profile 的 Cordis 补丁里注册一次 `dsh-plugin-shepherd`。如已加载包内的 `cordis.patch.yml`，请修改已有条目，避免重复注册。
 
 开发和隔离测试使用 `@deepseek-ai/dsh@0.2.2-rc.1`。插件与独立服务分开运行，不需要另外启动 `npm start`。

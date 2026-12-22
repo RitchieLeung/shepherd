@@ -1,4 +1,8 @@
-import { parsePermissions, permissionMode, controlPermissions } from './herdr-permissions.js'
+import { claudeQuestion, sameClaudeForm, validClaudeAnswer, selectClaudeAnswer } from './claude-question.js'
+import { parsePermissions, permissionMode, permissionHint, controlPermissions } from './herdr-permissions.js'
+import { terminalMenu, controlMenu } from './herdr-menu.js'
+import { agyPrompt, selectPrompt, codexQuestion, selectCodexAnswer, validAnswerText } from './herdr-prompt.js'
+import { setTimeout as delay } from 'node:timers/promises'
 import { createHmac, randomBytes } from 'node:crypto'
 import { check, InputError, required } from './board.js'
 import { exchange } from './herdr-socket.js'
@@ -6,11 +10,13 @@ import { contextPercent } from './herdr-context.js'
 import { imagePreviews } from './previews.js'
 import { transcriptPage } from './transcript.js'
 import { historyPaging } from './herdr-history.js'
+import { agySurvey } from '../public/chat-status.js'
 import { commandFor } from '../public/commands.js'
 import {
   attachmentFiles,
   putAttachments,
   submitInput,
+  recoveryEditor,
   emptyComposer,
   emptyAgyComposer,
   emptyClaudeComposer,
@@ -18,6 +24,7 @@ import {
   stableScreen,
   workingFooter,
   pendingInputs,
+  withViewer,
 } from './herdr-media.js'
 
 import { parseMenu, controlModel, pendingModel, previewModels } from './herdr-models.js'
@@ -119,6 +126,84 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
   // Agy displays a prioritized message in the same place until its next
   // step. Keep only a signed receipt so the same item cannot be promoted twice.
   const prioritized = new Map()
+  const submittedPrompts = new Map()
+  // A released lease can only identify its own interrupted paste. Keep
+  // short-lived keyed digests, never a draft, terminal snapshot or lease.
+  const interrupted = new Map()
+  function echoSignature(session, row, lease, editor) {
+    return sign(session, row, ['unsent', row.address, row.agent, row.cwd, editor.footer, editor.body], lease)
+  }
+  function rememberPaste(session, row, lease, screen, text) {
+    const editor = recoveryEditor(screen, row)
+    if (!lease || !editor) return
+    const now = Date.now()
+    for (const [id, item] of interrupted) if (now >= item.expires) interrupted.delete(id)
+    interrupted.set(session, {
+      status: row.agent_status,
+      sequence: row.state_change_seq,
+      owner: sign(session, row, ['sender'], lease),
+      proof: echoSignature(session, row, lease, { footer: editor.footer, body: text }),
+      waitUntil: now + 6000,
+      expires: now + 5 * 60 * 1000,
+    })
+  }
+  function lateEcho(session, row, lease, screen) {
+    const attempt = interrupted.get(session)
+    const now = Date.now()
+    if (!attempt || now >= attempt.expires || !lease) return
+    // A delayed done -> idle acknowledgement may arrive after detaching.
+    // Sign the original status, then pin the newly observed sequence.
+    const original = { ...row, agent_status: attempt.status, state_change_seq: attempt.sequence }
+    if (attempt.owner !== sign(session, original, ['sender'], lease)) return
+    if (!sameTurn(original, row) && !(now < attempt.waitUntil && pasteTransition(original, row))) return
+    const editor = recoveryEditor(screen, row, true)
+    if (editor && echoSignature(session, original, lease, editor) === attempt.proof) {
+      attempt.status = row.agent_status
+      attempt.sequence = row.state_change_seq
+      attempt.owner = sign(session, row, ['sender'], lease)
+      attempt.proof = echoSignature(session, row, lease, editor)
+      attempt.verified = true
+      return { resumeReply: editor.body }
+    }
+    if (attempt.verified) interrupted.delete(session)
+    else if (now < attempt.waitUntil) return { waitingEcho: true }
+  }
+  // Codex flattens a pinned question, and wraps an ordinary one. A matching
+  // send can settle the boundary even if a *later* reply bullet is visible.
+  // Keep one keyed fingerprint per session, never text or a replayable input.
+  const codexEchoes = new Map()
+  const compactEcho = (s) => s.normalize('NFC').replace(/\s+/gu, '')
+  const echoProof = (session, row, text) =>
+    createHmac('sha256', key)
+      .update(JSON.stringify(['echo', session, row.terminal_id, active(row), row.thread, text]))
+      .digest('base64url')
+  function rememberCodexEcho(session, row, text) {
+    const value = compactEcho(text)
+    for (const [id, entry] of codexEchoes) if (entry.expires <= Date.now()) codexEchoes.delete(id)
+    codexEchoes.set(session, {
+      proof: echoProof(session, row, value),
+      length: value.length,
+      turn: row.completion_seq,
+      expires: Date.now() + 30 * 60 * 1000,
+    })
+  }
+  function codexEchoRows(session, row, screen) {
+    const echo = codexEchoes.get(session)
+    if (!echo || !screen.startsWith('› ')) return
+    if (echo.expires <= Date.now() || row.completion_seq < echo.turn || row.completion_seq > echo.turn + 1) {
+      codexEchoes.delete(session)
+      return
+    }
+    const lines = screen.split('\n')
+    let value = compactEcho(lines[0].slice(2))
+    let count = 1
+    while (value.length < echo.length && count < lines.length) {
+      const next = lines[count++]
+      if (next.trim() && !next.startsWith('  ')) return
+      value += compactEcho(next)
+    }
+    if (value.length === echo.length && echo.proof === echoProof(session, row, value)) return count
+  }
   function queueReceipt(session, row, text) {
     const items = pendingInputs(text, row)
     if (!items) return
@@ -127,17 +212,22 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
       count: row.agent === 'Claude Code' ? undefined : items.length,
     }
   }
+  function surveyProof(session, row, text) {
+    // Account reset timers change even while the same survey is waiting.
+    const screen = text.trimEnd().replace(/\(↻ [^()\n]+\)(?=[^\n]*$)/g, '(↻)')
+    return sign(session, row, ['survey', row.cwd, screen])
+  }
   function inputRevision(session, row, text, lease, canFollowup) {
     const scope = canFollowup ? ['working', row.agent, row.address, row.cwd, workingFooter(text, row)] : text
+    if (canFollowup && row.agent === 'Codex') scope.push(codexQuestion(text, 'working')?.identity)
     return sign(session, row, scope, lease)
   }
-  function rememberMenu(session, row, menuToken, purpose = 'model') {
+  function rememberMenu(session, row, menuToken) {
     for (const [id, entry] of menus) if (entry.expires < Date.now()) menus.delete(id)
     menus.set(session, {
       id: row.terminal_id,
       turn: row.completion_seq,
       menuToken,
-      purpose,
       expires: Date.now() + 15 * 60 * 1000,
     })
   }
@@ -208,8 +298,8 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
         selectable && (codex || row.agent === 'Antigravity')
           ? parseMenu(result.text, row) || parsePermissions(result.text, row)
           : undefined
-      const overlay =
-        !!picker || (selectable && (codex || row.agent === 'Antigravity') && modalText(result.text))
+      const fallback = selectable && !picker && terminalMenu(result.text, row)
+      const overlay = !!picker || !!fallback
       const verified =
         usable && !overlay && before.thread === row.thread && before.cwd === row.cwd
           ? page?.messages
@@ -217,32 +307,104 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
       if (verified) previews.grant(verified)
       const agy = row.agent === 'Antigravity'
       const claude = row.agent === 'Claude Code'
+      const survey =
+        agy &&
+        selectable &&
+        !overlay &&
+        !row.reportKind &&
+        !before.reportKind &&
+        agySurvey(result.text.trimEnd().split('\n'))
+      let interaction,
+        promptProof,
+        canSkipSurvey = false
+      if (
+        ((agy && (status === 'blocked' || survey)) ||
+          ((codex || claude) &&
+            row.reported &&
+            before.reported &&
+            before.thread === row.thread &&
+            ((codex && status === 'working' && !modalText(result.text)) ||
+              (status === 'blocked' &&
+                row.reportKind === 'question' &&
+                before.reportKind === 'question')))) &&
+        usable &&
+        nativeTarget(before) &&
+        nativeTarget(row) &&
+        !a.lease &&
+        Number.isSafeInteger(row.state_change_seq) &&
+        row.cols === before.cols &&
+        row.rows === before.rows &&
+        row.cwd === before.cwd
+      ) {
+        if (survey) {
+          promptProof = surveyProof(session, row, result.text)
+          canSkipSurvey = submittedPrompts.get(session) !== promptProof
+        } else {
+          const prompt = agy
+            ? agyPrompt(result.text)
+            : claude
+              ? claudeQuestion(result.text)
+              : codexQuestion(result.text, status)
+          if (prompt) {
+            const { identity, selected, ...details } = prompt
+            promptProof = sign(session, row, ['prompt', row.cwd, identity])
+            if (submittedPrompts.get(session) !== promptProof) interaction = details
+          }
+        }
+      }
+      if (status !== 'blocked' && usable && !promptProof && !pending.has(session))
+        submittedPrompts.delete(session)
       const empty = claude
         ? emptyClaudeComposer(result.text, row.cols, status === 'working')
         : agy
           ? emptyAgyComposer(result.text, row.cols)
           : codex && emptyComposer(result.text)
-      const draft = (codex || agy || claude) && !empty && !overlay
-      const owner = menus.get(session)?.menuToken
-      const purpose = picker?.kind === 'permissions' ? 'permissions' : 'model'
-      const canDismiss =
-        !!overlay &&
+      const draft = (codex || agy || claude) && !empty && !overlay && !interaction && !canSkipSurvey
+      const owned = ownMenu(session, row)
+      const owner = owned ? menus.get(session).menuToken : undefined
+      const purpose = !picker ? 'terminal' : picker.kind === 'permissions' ? 'permissions' : 'model'
+      const available =
+        overlay &&
+        nativeTarget(before) &&
         nativeTarget(row) &&
-        ownMenu(session, row) &&
         !a.lease &&
-        (!owner || (owner === menuToken && !!picker && menus.get(session)?.purpose === purpose))
+        before.cols === row.cols &&
+        before.rows === row.rows &&
+        before.cwd === row.cwd &&
+        before.thread === row.thread
+      const canDismiss = available && owned && !!owner && owner === menuToken
+      const resumeMenu = available && !canDismiss ? purpose : undefined
       const canSubmitNative = usable && empty && !overlay && nativeTarget(row)
       const canResume = (codex || agy) && selectable && !empty && !overlay && !a.lease && nativeTarget(row)
       const resumeModel = canResume && pendingModel(result.text, row)
       const resumeEffort = agy && canResume && pendingModel(result.text, row, '/effort')
+      const resumePermissions = codex && canResume && permissionHint(result.text)
       const canAttach = (codex || agy || claude) && canSubmitNative
       const mode = canSubmitNative ? permissionMode(result.text, row) : undefined
-      const modelMenu = canDismiss && owner ? picker : undefined
+      const modelMenu = canDismiss ? picker : undefined
       if (!overlay && !pending.has(session)) menus.delete(session)
+      const recovery =
+        selectable &&
+        !a.lease &&
+        !overlay &&
+        !interaction &&
+        !canSkipSurvey &&
+        !row.reportKind &&
+        nativeTarget(before) &&
+        nativeTarget(row) &&
+        !modalText(result.text) &&
+        before.thread === row.thread &&
+        before.cwd === row.cwd &&
+        before.cols === row.cols &&
+        before.rows === row.rows
+          ? lateEcho(session, row, lease, result.text)
+          : undefined
       const ready =
+        !recovery &&
         usable &&
         !overlay &&
         !draft &&
+        !canSkipSurvey &&
         ((status === 'idle' && (!claude || canSubmitNative)) || (status === 'done' && canSubmitNative))
       const canFollowup = !!(
         status === 'working' &&
@@ -259,13 +421,27 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
       const queue = canFollowup ? queueReceipt(session, row, result.text) : undefined
       if (status !== 'working' || (canFollowup && !queue && !pending.has(session)))
         prioritized.delete(session)
-      const revision = inputRevision(session, row, result.text, a.lease, canFollowup)
+      // The spinner above a live question changes every second. Bind a
+      // decision to the signed question itself, never to streamed output.
+      const revision = overlay
+        ? sign(session, row, ['menu', row.cwd, result.text, owner])
+        : (codex || claude || survey) && promptProof && !canFollowup
+          ? promptProof
+          : inputRevision(session, row, result.text, a.lease, canFollowup)
       return {
         row,
+        promptProof,
         decorated: rawText !== result.text,
         data: {
+          ...recovery,
+          interaction,
+          canSkipSurvey,
           text: result.text.slice(-160000),
           messages: verified,
+          echoedRows:
+            includeChat && codex && usable && !overlay && !verified
+              ? codexEchoRows(session, row, result.text)
+              : undefined,
           historyPage: verified ? paging.messages(page, result.text) : undefined,
           complete,
           turn: row.completion_seq,
@@ -282,7 +458,12 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
           model: modelLabel(result.text, row),
           resumeModel,
           permissionMode: mode,
-          canPermissions: !!(ready && canSubmitNative && !a.lease && (codex || mode)),
+          canPermissions: resumePermissions || !!(ready && canSubmitNative && !a.lease && (codex || mode)),
+          resumePermissions,
+          resumeMenu,
+          menuOwned: !!(resumeMenu && owner),
+          menuActions: canDismiss && fallback ? fallback.actions : undefined,
+          menuForm: canDismiss && fallback ? fallback.form : undefined,
           resumeEffort,
           canModel: resumeModel || !!((codex || agy) && ready && canAttach && !a.lease),
           canEffort: agy && (resumeEffort || !!(ready && canAttach && !a.lease)),
@@ -320,12 +501,16 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
     session,
     row,
     snap,
-    { files = [], text = '', escape = false, choice, permission, confirmed, delivery },
+    { files = [], text, menuAction, choice, permission, confirmed, delivery, lease, resume },
   ) {
-    if (escape) check(snap.canDismiss && !snap.modelMenu, '没有可关闭的菜单', 409)
+    if (menuAction) check(snap.canDismiss && !snap.modelMenu, '没有可操作的菜单', 409)
     else if (!choice)
       check(
-        (delivery ? snap.canFollowup : snap.ready) && nativeTarget(row),
+        (resume
+          ? !!snap.resumeReply && snap.resumeReply === text
+          : delivery
+            ? snap.canFollowup
+            : snap.ready) && nativeTarget(row),
         '无法确认输入框，已阻止发送',
         409,
       )
@@ -353,7 +538,9 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
       check(
         sameTurn(expected, now) &&
           nativeTarget(now) &&
-          (!delivery || (now.reported && now.thread === row.thread && now.cwd === row.cwd)) &&
+          now.thread === row.thread &&
+          now.cwd === row.cwd &&
+          (!delivery || now.reported) &&
           now.cols === row.cols &&
           now.rows === row.rows,
         changed,
@@ -383,21 +570,206 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
       return screen.text
     }
     verify(await rpc('terminal.get', { terminal: row.address }))
+    if (menuAction)
+      return controlMenu({ path, signal, row, verify, current, choice: menuAction, text, confirmed })
     if (permission) return controlPermissions({ path, signal, row, verify, current, choice, confirmed })
     if (choice) return controlModel({ path, signal, row, verify, current, choice })
-    const upload = await putAttachments(rpc, row.address, files, text)
-    const after = await submitInput({ path, signal, row, ...upload, verify, current, escape, delivery })
+    let after
+    if (resume) {
+      await withViewer(path, signal, row, verify, async (write) => {
+        const screen = await current(true)
+        check(
+          !board.agent(session).lease && lateEcho(session, row, lease, screen)?.resumeReply === text,
+          changed,
+          409,
+        )
+        // Consume before the only key. Transport failures after this point
+        // have uncertain delivery and must never offer another Return.
+        interrupted.delete(session)
+        write('\r')
+        await delay(550, undefined, { signal })
+      })
+    } else {
+      const upload = await putAttachments(rpc, row.address, files, text)
+      after = await submitInput({
+        path,
+        signal,
+        row,
+        ...upload,
+        verify,
+        current,
+        delivery,
+        unverified:
+          !files.length && !delivery && !text.startsWith('/')
+            ? () => rememberPaste(session, expected, lease, snap.text, text)
+            : undefined,
+      })
+    }
     if (row.agent === 'Antigravity' && delivery) {
       const receipt = after && queueReceipt(session, row, after)
       if (delivery !== 'queue' && receipt) prioritized.set(session, receipt.proof)
       else prioritized.delete(session)
     }
-    if (escape || delivery) return false
+    if (delivery) return false
     try {
       const now = await inspect(session, row)
       return now.agent_status === 'working' || now.completion_seq > snap.turn
     } catch {
       throw new InputError(uncertain, 502)
+    }
+  }
+
+  async function answerPrompt(session, row, snap, proof, choice, answer) {
+    const codex = row.agent === 'Codex'
+    const claude = row.agent === 'Claude Code'
+    const navigation = choice === 'open' || choice === 'back'
+    const prompt = snap.interaction
+    const matches = (now) =>
+      nativeTarget(now) &&
+      sameTurn(row, now) &&
+      now.cols === row.cols &&
+      now.rows === row.rows &&
+      now.cwd === row.cwd &&
+      (!(codex || claude || snap.canSkipSurvey) ||
+        (now.reported && now.thread === row.thread && now.reportKind === row.reportKind)) &&
+      !board.agent(session)?.lease
+    const verify = (raw) => check(matches(identity(session, row, raw)), changed, 409)
+    const read = async () => {
+      const screen = await rpc('terminal.read', { terminal: row.address, lines: 0 })
+      check(screen.complete === true && typeof screen.text === 'string', changed, 409)
+      verify(await rpc('terminal.get', { terminal: row.address }))
+      return stableScreen(screen.text, row.agent)
+    }
+    // A live screen may be newer than the dashboard. Only a matching,
+    // unedited automatic reminder is eligible to close on receipt.
+    const reminder =
+      row.agent_status === 'blocked' &&
+      sameTurn(row, route(session)) &&
+      board.one(
+        "SELECT id,rev FROM tasks WHERE session=? AND status='open' AND kind IN ('approval','question') AND blocked=1 AND manual=0 AND priority=0 AND count=1",
+        session,
+      )
+    const uncertainPrompt = '未能确认操作结果，请核对终端，勿重复提交。'
+    try {
+      await withViewer(path, signal, row, verify, async (write) => {
+        const current = await read()
+        check(submittedPrompts.get(session) !== proof, changed, 409)
+        const commit = () => submittedPrompts.set(session, proof)
+        if (!codex && !claude) {
+          if (snap.canSkipSurvey) {
+            check(
+              choice === 'skip' &&
+                agySurvey(current.trimEnd().split('\n')) &&
+                surveyProof(session, row, current) === proof,
+              changed,
+              409,
+            )
+            commit()
+            // AGY handles the digit directly. A newline would land in the editor.
+            write('0')
+            return
+          }
+          check(current === snap.text, changed, 409)
+          return selectPrompt(current, choice, write, read, commit, signal)
+        }
+        const live = claude ? claudeQuestion(current) : codexQuestion(current, row.agent_status)
+        check(live && sign(session, row, ['prompt', row.cwd, live.identity]) === proof, changed, 409)
+        if (claude) return selectClaudeAnswer(live, choice, answer, write, read, commit, signal)
+        if (navigation) {
+          if (choice === 'open')
+            check(
+              !modalText(current) && workingFooter(current, row) === workingFooter(snap.text, row),
+              changed,
+              409,
+            )
+          write(choice === 'open' ? '\x1b[1;2D' : '\x1b[1;2C')
+          return
+        }
+        return selectCodexAnswer(live, choice, answer, write, read, commit, signal)
+      })
+      for (let i = 0; i < 18; i++) {
+        await delay(120, undefined, { signal })
+        if (snap.canSkipSurvey) {
+          const { row: next, data } = await snapshot({ session })
+          check(
+            next.terminal_id === row.terminal_id &&
+              next.address === row.address &&
+              next.agent === row.agent &&
+              !next.reportKind &&
+              (sameTurn(row, next) || pasteTransition(row, next)) &&
+              nativeTarget(next) &&
+              next.cols === row.cols &&
+              next.rows === row.rows &&
+              next.cwd === row.cwd &&
+              !data.manual,
+            changed,
+            409,
+          )
+          if (!data.complete || agySurvey(data.text.trimEnd().split('\n'))) continue
+          check(
+            data.ready &&
+              emptyAgyComposer(data.text, next.cols) &&
+              workingFooter(data.text, next) === snap.text.trimEnd().split('\n').at(-2),
+            changed,
+            409,
+          )
+          return { ok: true, revision: data.revision }
+        }
+        const after = await inspect(session, row)
+        if (claude && sameTurn(after, row)) {
+          // All tabs and the final review share one blocked Herdr turn.
+          // Do not close the reminder until Claude actually resumes.
+          if (prompt.count > 1 && !prompt.submitAll) {
+            const next = claudeQuestion(await read())
+            if (sameClaudeForm(prompt, next) && (next.submitAll || next.detail !== prompt.detail)) {
+              return { ok: true, more: true, review: !!next.submitAll }
+            }
+          }
+          continue
+        }
+        if (codex && sameTurn(after, row)) {
+          const screen = await read()
+          const next = codexQuestion(screen, row.agent_status)
+          if (navigation) {
+            if (next?.kind === (choice === 'open' ? 'async' : 'queued')) return { ok: true }
+            continue
+          }
+          // Working is also the state *before* an async response. Wait for
+          // the native editor to return, or for a verified next question.
+          if (next?.kind === 'blocking' && next.remaining < prompt.remaining) {
+            board.log(session, 'sent', '已确认 Codex 问卷中的一项')
+            return { ok: true, more: true }
+          }
+          if (
+            !(
+              prompt.kind === 'async' &&
+              (emptyComposer(screen) || (next?.kind === 'async' && next.count < prompt.count))
+            )
+          )
+            continue
+        }
+        if (navigation) break
+        if (
+          after.reported &&
+          after.report === row.report &&
+          ['working', 'idle', 'done'].includes(after.agent_status)
+        ) {
+          board.atomic(() => {
+            const task = reminder && board.task(reminder.id)
+            if (task && task.rev === reminder.rev && task.status === 'open' && !task.manual)
+              board.finish(task, '已在会话中处理交互提示')
+            board.log(session, 'sent', '已向 ' + row.agent + ' 提交本次选择')
+          })
+          return { ok: true }
+        }
+        if (!sameTurn(after, row)) break
+      }
+      if (navigation) throw new InputError('未能核对问题界面，请在终端查看。', 409)
+      throw new InputError(uncertainPrompt, 502)
+    } catch (e) {
+      if (e instanceof InputError && submittedPrompts.get(session) !== proof) throw e
+      if (snap.canSkipSurvey) throw new InputError('未能确认终端输入框为空，消息未发送。请核对终端。', 409)
+      throw new InputError(uncertainPrompt, 502)
     }
   }
 
@@ -414,7 +786,14 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
     confirmed,
     delivery,
     queueProof,
+    resume = false,
   }) {
+    check(
+      resume === false ||
+        (resume === true && op === 'reply' && !delivery && typeof lease === 'string' && !!lease),
+      changed,
+      409,
+    )
     const promote = delivery === 'promote'
     if (promote)
       check(
@@ -440,7 +819,7 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
     check(!scrolling.has(session), '正在读取历史，请稍后再试', 409)
     let command,
       files = []
-    if (op === 'reply') board.target(session, lease)
+    if (op === 'reply' && !resume) board.target(session, lease)
     if (op === 'reply' && !promote) {
       files = attachmentFiles(images, documents)
       check(
@@ -459,6 +838,7 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
         command = commandFor(text, target.agent)
         check(
           command &&
+            command.name !== '/permissions' &&
             !files.length &&
             (target.agent === 'Codex' || !['/model', '/effort'].includes(command.name)),
           '请从 / 列表中选择命令，命令不能附带附件',
@@ -469,8 +849,39 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
     }
     pending.add(session)
     try {
-      const { row, data: snap, decorated } = await snapshot({ session, lease, menuToken })
+      const { row, data: snap, decorated, promptProof } = await snapshot({ session, lease, menuToken })
       check(snap.revision === revision, changed, 409)
+      if (op === 'interact') {
+        const prompt = snap.interaction
+        const valid = snap.canSkipSurvey
+          ? choice === 'skip'
+          : prompt &&
+            (choice === 'open'
+              ? prompt.kind === 'queued' && snap.canFollowup
+              : choice === 'back'
+                ? prompt.kind === 'async'
+                : Number.isInteger(choice) && prompt.choices.some((c) => c.index === choice))
+        const free = prompt?.kind === 'async' && Number.isInteger(choice) && choice === prompt.freeform
+        check(
+          confirmed === true &&
+            !delivery &&
+            (prompt?.kind === 'claude'
+              ? validClaudeAnswer(prompt, choice, text)
+              : free
+                ? validAnswerText(text)
+                : text === undefined && valid) &&
+            !lease &&
+            !menuToken &&
+            Array.isArray(images) &&
+            !images.length &&
+            Array.isArray(documents) &&
+            !documents.length &&
+            promptProof,
+          '请重新核对交互选项。',
+          409,
+        )
+        return await answerPrompt(session, row, snap, promptProof, choice, text)
+      }
       if (promote) check(snap.queue && snap.queue.proof === queueProof, '排队消息已变化，请刷新', 409)
       if (op === 'permissions' || op === 'model') {
         const permission = op === 'permissions'
@@ -481,19 +892,24 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
           if (permission && !opening) {
             menus.delete(session)
             const after = await snapshot({ session })
-            return { ok: true, revision: after.data.revision, permissionMode: after.data.permissionMode }
+            return {
+              ok: true,
+              ...result,
+              revision: after.data.revision,
+              permissionMode: after.data.permissionMode,
+            }
           }
           // Claim only the menu we just verified. A second tab may read the
           // terminal, but cannot select or cancel the first tab's menu.
           if (opening) menuToken = randomBytes(24).toString('base64url')
-          rememberMenu(session, row, menuToken, op)
+          rememberMenu(session, row, menuToken)
           const after = await snapshot({ session, menuToken })
           if (!after.data.overlay) menus.delete(session)
           return {
             ok: true,
             ...result,
             revision: after.data.revision,
-            menuToken: after.data.modelMenu ? menuToken : undefined,
+            menuToken: after.data.overlay ? menuToken : undefined,
           }
         } catch (e) {
           if (e instanceof InputError) throw e
@@ -503,15 +919,48 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
           )
         }
       }
-      if (op === 'dismiss') {
-        check(snap.canDismiss && !snap.modelMenu, '没有可关闭的菜单', 409)
-        menus.delete(session)
-        await nativeInput(session, row, snap, { escape: true })
-        return { ok: true }
+      if (op === 'menu' || op === 'dismiss') {
+        check(
+          !lease && Array.isArray(images) && !images.length && Array.isArray(documents) && !documents.length,
+          changed,
+          409,
+        )
+        if (op === 'menu' && choice === 'resume') {
+          check(snap.resumeMenu && confirmed === true && text === undefined, changed, 409)
+          // Explicit recovery changes the signed revision, without sending
+          // input. An old tab cannot act on, or auto-close, the reclaimed menu.
+          const token = randomBytes(24).toString('base64url')
+          rememberMenu(session, row, token)
+          return { ok: true, menuToken: token }
+        }
+        const menuAction = op === 'dismiss' ? 'dismiss' : choice
+        check(
+          snap.canDismiss && !snap.modelMenu && (op === 'dismiss' || snap.menuActions?.includes(choice)),
+          changed,
+          409,
+        )
+        const result = await nativeInput(session, row, snap, { menuAction, text, confirmed })
+        // Esc can return to a parent menu. Keep control until the composer
+        // actually returns, including when the next screen is a picker.
+        const after = await snapshot({ session, menuToken })
+        if (!after.data.overlay) menus.delete(session)
+        return {
+          ok: true,
+          ...result,
+          revision: after.data.revision,
+          menuToken: after.data.overlay ? menus.get(session)?.menuToken : undefined,
+        }
       }
-      check(delivery ? snap.canFollowup : snap.ready, changed, 409)
+      if (resume)
+        check(
+          snap.draft && snap.resumeReply && snap.resumeReply === text && !command && !files.length,
+          changed,
+          409,
+        )
+      else check(delivery ? snap.canFollowup : snap.ready, changed, 409)
       check(!delivery || !command, '请等待当前任务结束后再使用命令', 409)
       if (op === 'take' || op === 'retake') {
+        interrupted.delete(session)
         return board.atomic(() => {
           if (op === 'retake') board.action({ op: 'release', session, lease: board.agent(session).lease })
           board.action({ op: 'take', session })
@@ -526,7 +975,7 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
       check(op === 'reply', '无效的操作')
       if (command?.name === '/compact') check(snap.canCompact, '请等待终端输入框空闲后再压缩', 409)
       if (files.length) check(snap.canAttach, '请在可核实的输入框中发送', 409)
-      board.target(session, lease)
+      if (!resume) board.target(session, lease)
       // Bind the receipt to the turn verified by the signed screen *before*
       // sending. The mirror can already be working by the time delivery returns.
       const observed = route(session)
@@ -534,12 +983,13 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
         !command && observed.completion_seq === snap.turn && ['idle', 'done'].includes(observed.agent_status)
           ? board.unreadResult(session)
           : undefined
-      board.action({ op: 'release', session, lease })
+      if (!resume) board.action({ op: 'release', session, lease })
       let started = false
       try {
         // A decorated Codex prompt never becomes quiescent for terminal.send.
         // Use the same empty-prompt + echo checks as image submissions.
         if (
+          resume ||
           delivery ||
           row.agent === 'Claude Code' ||
           files.length ||
@@ -547,18 +997,24 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
           decorated ||
           (command && row.agent === 'Antigravity')
         ) {
-          started = await nativeInput(session, row, snap, { files, text, delivery })
+          started = await nativeInput(session, row, snap, { files, text, delivery, lease, resume })
         } else {
           const sent = await rpc('terminal.send', { terminal: row.address, text, if: 'idle' }, 15000)
           check(!signal.aborted && sent.status === snap.status && sent.turn === snap.turn, uncertain, 502)
           started = sent.started === true
         }
+        if (row.agent === 'Codex' && started && !command && !files.length)
+          rememberCodexEcho(session, row, text)
         if (delivery) {
           board.log(session, 'sent', delivery === 'queue' ? '已向终端提交排队消息' : '已向终端提交插队消息')
           return { ok: true, started: false, delivery }
         }
         if (started && result) board.confirmReply(result)
-        if (command && command.name !== '/compact') rememberMenu(session, row)
+        // Bind slash-command menus to their opener, just like a picker. A
+        // later read of a normal composer will discard this short-lived claim.
+        const commandToken =
+          command && command.name !== '/compact' ? randomBytes(24).toString('base64url') : undefined
+        if (commandToken) rememberMenu(session, row, commandToken)
         board.log(
           session,
           'sent',
@@ -568,7 +1024,7 @@ export function sessionAccess({ board, path, signal, rowFor, project, onContext 
               ? 'Herdr 已接收人工回复，开始执行'
               : '已提交到 Herdr，尚未确认开始执行',
         )
-        return { ok: true, started, command: command?.name }
+        return { ok: true, started, command: command?.name, menuToken: commandToken }
       } catch (e) {
         if (e instanceof InputError) throw e
         throw new InputError(uncertain, 502)

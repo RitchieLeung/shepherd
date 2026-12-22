@@ -4,8 +4,13 @@ import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { Board } from '../src/board.js'
 import { handler } from '../src/http.js'
+import { claudeQuestion } from '../src/claude-question.js'
+import { ask, multiple, review } from './claude-question.js'
 import { claudeScreen } from './claude-screen.js'
-import { codexScreen, agyScreen } from './table-screens.js'
+import { toolPrompt, survey } from './agy-prompt.js'
+import { agyPrompt, codexQuestion } from '../src/herdr-prompt.js'
+import { pending as queuedQuestion, liveQuestion } from './codex-question.js'
+import { codexScreen, agyScreen, pinnedTable, pinnedProse } from './table-screens.js'
 const board = new Board()
 for (const [i, name] of ['Codex', 'Antigravity', 'Claude Code'].entries())
   board.ingest({
@@ -53,6 +58,9 @@ const statusSample = [
   '  ? for shortcuts',
 ].join('\n')
 let opened = 0
+let block,
+  decisions = 0
+let questionScreen, claudeAsk, surveyOpen
 const content =
   '### ' +
   title +
@@ -80,6 +88,53 @@ const herdr = {
             session === 'herdr:0' ? ['GPT-6.3-Astra', 'GPT-6.2-Sol'] : ['Gemini Neon', 'Gemini Carbon'],
         }
       reads++
+      if (session === 'herdr:0' && questionScreen && !past) {
+        const text =
+          '› 先检查本地临时存储。\n\n• 我会先核对用量，再验证超限和恢复两种情况。\n\n' + questionScreen
+        const interaction = codexQuestion(text, 'working')
+        return {
+          status: 'working',
+          complete: true,
+          ready: false,
+          canFollowup: interaction.kind === 'queued',
+          text,
+          revision: questionScreen === queuedQuestion ? 'pending' : 'question',
+          interaction,
+        }
+      }
+      if (session === 'herdr:1' && surveyOpen && !past)
+        return {
+          text: survey,
+          status: 'done',
+          ready: false,
+          canSkipSurvey: true,
+          contextUsed: 22,
+          model: 'Neon High',
+          revision: 'survey',
+          complete: true,
+          canAttach: false,
+        }
+      if (session === 'herdr:1' && block && !past) {
+        return {
+          status: 'blocked',
+          complete: true,
+          ready: false,
+          text: block,
+          revision: String(version),
+          interaction: agyPrompt(block),
+        }
+      }
+      if (session === 'herdr:2' && claudeAsk && !past) {
+        const text = '❯ 帮我检查刚才的改动。\n\n● 先确认验证范围。\n\n' + claudeAsk
+        return {
+          text,
+          interaction: claudeQuestion(text),
+          status: 'blocked',
+          ready: false,
+          complete: true,
+          revision: claudeAsk === ask ? 'single' : claudeAsk === multiple ? 'multi' : 'review',
+        }
+      }
       if (session === 'herdr:2')
         return {
           text: claudeScreen,
@@ -178,6 +233,58 @@ const herdr = {
       }
     },
     action(a) {
+      if (a.op === 'interact' && surveyOpen) {
+        assert.deepEqual(a, {
+          op: 'interact',
+          session: 'herdr:1',
+          choice: 'skip',
+          revision: 'survey',
+          confirmed: true,
+        })
+        surveyOpen = false
+        return { ok: true, revision: String(version) }
+      }
+      if (a.op === 'interact' && a.session === 'herdr:0') {
+        assert.equal(a.confirmed, true)
+        if (a.choice === 'open') questionScreen = liveQuestion
+        else if (a.choice === 'back') questionScreen = queuedQuestion
+        else {
+          assert.equal(a.choice, 2)
+          assert.equal(a.text, '请使用本地验证')
+          questionScreen = undefined
+        }
+        return { ok: true }
+      }
+      if (a.op === 'interact' && a.session === 'herdr:2') {
+        assert.equal(a.confirmed, true)
+        if (claudeAsk === ask) {
+          assert.equal(a.choice, 2)
+          assert.equal(a.text, '只在本地验证')
+          claudeAsk = undefined
+        } else if (claudeAsk === multiple) {
+          assert.deepEqual(a.choice, [0, 1])
+          assert.equal(a.text, undefined)
+          claudeAsk = review
+          return { ok: true, more: true, review: true }
+        } else {
+          assert.equal(a.revision, 'review')
+          assert.equal(a.choice, 0)
+          claudeAsk = undefined
+        }
+        return { ok: true }
+      }
+      if (a.op === 'interact') {
+        assert.deepEqual(a, {
+          op: 'interact',
+          session: 'herdr:1',
+          choice: 3,
+          confirmed: true,
+          revision: String(version),
+        })
+        block = undefined
+        decisions++
+        return { ok: true }
+      }
       if (a.op === 'permissions') {
         assert.ok(!a.images && !a.files && !a.text)
         if (a.choice === 'nextMode') return { ok: true, revision: String(version), permissionMode: 'plan' }
@@ -483,6 +590,63 @@ try {
       terminalSample = false
     }
     await checkGrid('codex', codexScreen, 'MR')
+    terminalSample = pinnedTable
+    await click('刷新会话')
+    const pinned = page.locator('#chat .chat-user + article.markdown')
+    await pinned.getByRole('columnheader', { name: '核心能力' }).waitFor()
+    assert.deepEqual(await page.locator('#chat .chat-user').allTextContents(), [
+      '现在这几个功能可以交给大家试用了吗？',
+    ])
+    assert.equal(await pinned.locator('tbody tr').count(), 3)
+    assert.equal(await pinned.locator('li').count(), 2)
+    assert.doesNotMatch(await page.locator('#chat').innerText(), /━|─/)
+    assert.ok(await page.locator('#chat').evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+    await page.locator('#feed').evaluate((el) => (el.scrollTop = 0))
+    await shot('codex-pinned-table')
+    terminalSample = pinnedProse
+    await click('刷新会话')
+    await pinned.getByRole('columnheader', { name: '文件' }).waitFor()
+    assert.deepEqual(await page.locator('#chat .chat-user').allTextContents(), [
+      pinnedProse.split('\n')[0].slice(2),
+    ])
+    assert.equal(await pinned.locator('table').count(), 2)
+    assert.equal(await pinned.locator('h3').count(), 2)
+    assert.equal(await pinned.locator('li').count(), 2)
+    assert.match(await pinned.innerText(), /^我核查了/)
+    assert.doesNotMatch(await page.locator('#chat').innerText(), /━|─/)
+    assert.ok(await page.locator('#chat').evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+    await page.locator('#feed').evaluate((el) => (el.scrollTop = 0))
+    await shot('codex-pinned-prose')
+    terminalSample = false
+    questionScreen = queuedQuestion
+    await click('刷新会话')
+    const questionBox = page.locator('#interaction')
+    await questionBox.getByText('查看问题').waitFor()
+    assert.doesNotMatch(await page.locator('#chat').innerText(), /Queued follow-up|shift\+←/)
+    assert.ok(await page.locator('#steer').isHidden())
+    await shot('codex-pending-question')
+    await draft.fill('保留草稿')
+    await click('查看问题')
+    await questionBox.getByText('本地模拟').waitFor()
+    assert.ok(await draft.isHidden())
+    await shot('codex-answer')
+    await click('稍后回答')
+    await draft.waitFor()
+    assert.equal(await draft.inputValue(), '保留草稿')
+    await click('查看问题')
+    await click('测试环境')
+    await click('返回选择')
+    const questionInput = page.getByRole('textbox', { name: '自定义回答' })
+    await questionInput.fill('请使用本地验证')
+    await click('刷新会话')
+    assert.equal(await questionInput.inputValue(), '请使用本地验证')
+    await questionInput.press('Enter')
+    await questionBox.getByText('确认提交').waitFor()
+    assert.equal(questionScreen, liveQuestion)
+    await click('确认提交')
+    await draft.waitFor()
+    assert.equal(await draft.inputValue(), '保留草稿')
+    await draft.fill('')
     await click('刷新会话')
     await mobileLink.waitFor()
     await draft.fill('回来看这条草稿')
@@ -493,7 +657,138 @@ try {
     assert.equal(opened, initialImages + 1)
     assert.equal(await draft.inputValue(), '回来看这条草稿')
     await draft.fill('')
+    async function checkReading(agent) {
+      const feed = page.locator('#feed')
+      const output = page.locator('#chat details.tool-activity')
+      const indicator = page.locator('#jump')
+      const send = page.locator('#sendReply')
+      const text = '正文'.repeat(2050) + '最后一行'
+      await draft.fill(text)
+      assert.equal((await draft.inputValue()).length, text.length)
+      assert.ok(await send.isDisabled())
+      await draft.press('Enter')
+      await click('转为文本附件')
+      await page.locator('#attachments .file-chip').waitFor()
+      assert.match(await draft.inputValue(), /消息.txt/)
+      await page.locator('#attachments button').click()
+      await draft.fill('')
+      let offline = false
+      const messages = [
+        { role: 'user', text: '验证滚动位置' },
+        { role: 'activity', text: 'Ran checks\n输出内容' },
+        { role: 'assistant', text: '可选中的文字\n\n' + '一段很长的回复\n\n'.repeat(40) },
+      ]
+      const route = async (r) => {
+        if (offline) return r.abort()
+        const data = await (await r.fetch()).json()
+        await r.fulfill({ json: { ...data, messages } })
+      }
+      await page.route('**/api/screen', route)
+      await click('刷新会话')
+      await output.waitFor()
+      await draft.fill('第一行\n第二行\n第三行\n第四行\n第五行')
+      await page.waitForFunction(() => {
+        const el = document.querySelector('#feed')
+        return el.scrollHeight - el.scrollTop - el.clientHeight < 2
+      })
+      await feed.evaluate((el) => (el.scrollTop = 0))
+      await output.locator('summary').click()
+      await output.locator('pre').waitFor()
+      await feed.evaluate((el) => (el.scrollTop = 155))
+      const at = await feed.evaluate((el) => el.scrollTop)
+      const toolY = (await output.boundingBox()).y
+      await page.getByText('可选中的文字').evaluate((el) => window.getSelection().selectAllChildren(el))
+      messages.shift()
+      messages.at(-1).text += '新进展'
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+      await page.getByText('新进展').waitFor()
+      assert.ok(await output.locator('pre').isVisible())
+      assert.equal(await page.evaluate(() => window.getSelection().toString().trim()), '可选中的文字')
+      assert.ok(Math.abs((await output.boundingBox()).y - toolY) < 2)
+      assert.ok((await feed.evaluate((el) => el.scrollTop)) < at)
+      await indicator.filter({ hasText: '有新内容' }).waitFor()
+      await shot(agent + '-reading')
+      offline = true
+      await click('刷新会话')
+      await page.getByText(/同步中断/).waitFor()
+      assert.ok(await output.locator('pre').isVisible())
+      assert.ok(await send.isDisabled())
+      await draft.fill('恢复后继续')
+      offline = false
+      await click('刷新会话')
+      await page.locator('#sendReply:enabled').waitFor()
+      assert.equal(await draft.inputValue(), '恢复后继续')
+      assert.ok(Math.abs((await output.boundingBox()).y - toolY) < 2)
+      await indicator.click()
+      await indicator.waitFor({ state: 'hidden' })
+      await draft.fill('')
+      await page.unroute('**/api/screen', route)
+      await click('刷新会话')
+      await page.getByText('新进展').waitFor({ state: 'detached' })
+    }
+    async function checkResume(agent) {
+      const message = '执行过半，只重试尚未完成的部分'
+      const ops = []
+      let phase = 'ready'
+      const actions = async (route) => {
+        const { op, lease, resume, text } = route.request().postDataJSON()
+        ops.push(op)
+        if (op === 'take') return route.fulfill({ json: { lease: 'receipt', revision: 'taken' } })
+        assert.equal(lease, 'receipt')
+        assert.equal(text, message)
+        if (!resume) {
+          phase = 'wait'
+          return route.abort()
+        }
+        phase = 'sent'
+        return route.fulfill({ json: { ok: true, started: true } })
+      }
+      const screen = async (route) => {
+        if (phase === 'sent') return route.continue()
+        const data = await (await route.fetch()).json()
+        if (phase === 'wait' || phase === 'draft') {
+          assert.equal(route.request().postDataJSON().lease, 'receipt')
+          Object.assign(data, {
+            ready: false,
+            revision: 'echo',
+            draft: true,
+            waitingEcho: phase === 'wait',
+            resumeReply: phase === 'draft' ? message : undefined,
+          })
+        }
+        await route.fulfill({ json: data })
+      }
+      await page.route('**/api/action', actions)
+      await page.route('**/api/screen', screen)
+      await draft.fill(message)
+      await draft.press('Enter')
+      await page.locator('#guidance').filter({ hasText: '正在核对终端草稿' }).waitFor()
+      assert.ok(await page.locator('#sendReply').isDisabled())
+      phase = 'draft'
+      await click('刷新会话')
+      await page.getByRole('button', { name: '继续发送', exact: true }).waitFor()
+      assert.ok(await page.locator('#feedback').isHidden())
+      await shot(agent + '-resume')
+      await draft.fill(message + '。')
+      assert.ok(await page.locator('#sendReply').isDisabled())
+      await draft.fill(message)
+      assert.deepEqual(ops, ['take', 'reply'])
+      // The draft clears before the post-send refresh. Keep the route registered
+      // until that request completes, before the next scenario replaces it.
+      const refreshed = page.waitForResponse(
+        (response) => phase === 'sent' && response.url().endsWith('/api/screen') && response.ok(),
+      )
+      await draft.press('Enter')
+      await refreshed
+      await page.waitForFunction(() => document.querySelector('[name=reply]').value === '')
+      assert.deepEqual(ops, ['take', 'reply', 'reply'])
+      assert.equal(phase, 'sent')
+      await page.unroute('**/api/action', actions)
+      await page.unroute('**/api/screen', screen)
+    }
     const checkFollowups = async (agent) => {
+      await checkResume(agent)
+      await checkReading(agent)
       working = true
       await click('刷新会话')
       const priority = page.locator('#steer')
@@ -592,7 +887,9 @@ try {
     const modelChoice = modelPicker.getByText('GPT-6.3-Astra', { exact: true })
     await modelChoice.waitFor()
     await shot('codex-picker')
-    await modelChoice.click()
+    await page.keyboard.press('ArrowDown')
+    assert.equal(await modelPicker.locator(':focus').innerText(), 'GPT-6.3-Astra')
+    await page.keyboard.press('Enter')
     await modelPicker.getByText('选择思考强度', { exact: true }).waitFor()
     assert.match(await modelPicker.locator('p').innerText(), /GPT-6.3-Astra.*仅当前会话/)
     assert.equal(await modelPicker.locator('.model-step').innerText(), '2 / 2')
@@ -606,7 +903,12 @@ try {
     await modelChoice.click()
     await click('返回上一级')
     await modelChoice.click()
-    await modelPicker.locator('[data-choice="High"]').click()
+    await modelPicker.locator('[data-choice="High"]:enabled').waitFor()
+    await page.keyboard.press('Home')
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('ArrowDown')
+    assert.equal(await modelPicker.locator(':focus').innerText(), '高')
+    await page.keyboard.press('Enter')
     await modelPicker.waitFor({ state: 'hidden' })
     assert.equal(await page.locator('#modelButton').innerText(), 'GPT-6.3-Astra high')
     assert.equal(await draft.inputValue(), '先保留这条草稿')
@@ -806,6 +1108,60 @@ try {
       await draft.fill('')
     }
     await shot('agy-compact')
+    surveyOpen = true
+    await click('刷新会话')
+    const skip = page.getByRole('button', { name: '跳过评价' })
+    await skip.waitFor()
+    await draft.fill('给评论')
+    await page.locator('#sendReply:enabled').waitFor()
+    await page.locator('#guidance').filter({ hasText: '发送时会自动跳过评价' }).waitFor()
+    assert.doesNotMatch(await page.locator('#chat').innerText(), /Good|Fine|Usage|CLI experience/)
+    await shot('agy-survey')
+    await click('终端')
+    assert.match(await page.locator('#screen').innerText(), /CLI experience/)
+    await click('对话')
+    assert.equal(surveyOpen, true)
+    await skip.click()
+    await checkAgy()
+    assert.ok(await skip.isHidden())
+    assert.equal(await draft.inputValue(), '给评论')
+    assert.ok(await page.locator('#sendReply').isEnabled())
+    await draft.fill('')
+    const saved = decisions
+    await draft.fill('不要把这条草稿一起送出')
+    block = toolPrompt()
+    version++
+    await page.locator('#reload').click()
+    const prompt = page.locator('#interaction')
+    await prompt.getByText('issue_tracker/get_status', { exact: true }).waitFor()
+    assert.ok(await draft.isHidden())
+    assert.doesNotMatch(await page.locator('#chat').innerText(), /allow tool call|Persist to|settings\.json/)
+    await shot('agy-blocked')
+    await click('仅允许本次')
+    await page.getByRole('button', { name: '确认允许' }).waitFor()
+    await shot('agy-approve')
+    block = toolPrompt(1, 'issue_tracker/get_details')
+    version++
+    await page.locator('#reload').click()
+    await prompt.getByText('issue_tracker/get_details', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('button', { name: '确认允许' }).count(), 0)
+    assert.equal(decisions, saved)
+    await click('拒绝本次')
+    await click('返回选择')
+    assert.equal(decisions, saved)
+    await click('拒绝本次')
+    await click('确认拒绝')
+    await draft.waitFor()
+    assert.equal(decisions, saved + 1)
+    assert.equal(await draft.inputValue(), '不要把这条草稿一起送出')
+    await draft.fill('')
+    block = 'Unknown prompt: please authenticate'
+    await page.locator('#reload').click()
+    await page.locator('#screen').filter({ hasText: 'Unknown prompt' }).waitFor()
+    assert.equal(await prompt.locator('button:visible').count(), 0)
+    block = undefined
+    await page.locator('#reload').click()
+    await checkAgy()
     const agyRule = '─'.repeat(60)
     terminalSample = [
       agyRule,
@@ -875,7 +1231,10 @@ try {
     await modelPicker.waitFor({ state: 'hidden' })
     await draft.fill('\\effort')
     await draft.press('Enter')
-    await modelPicker.locator('[data-choice="xhigh"]').click()
+    await modelPicker.locator('[data-choice="xhigh"]:enabled').waitFor()
+    await page.keyboard.press('ArrowUp')
+    assert.equal(await modelPicker.locator(':focus').getAttribute('data-choice'), 'xhigh')
+    await page.keyboard.press('Enter')
     await modelPicker.waitFor({ state: 'hidden' })
     await draft.fill('/')
     assert.equal(await page.locator('#hints').getByText('/status').count(), 0)
@@ -957,6 +1316,45 @@ try {
     assert.doesNotMatch(await chat.innerText(), /changelog|Update installed|Thought for|done |Billing|▀/)
     assert.ok(await chat.evaluate((el) => el.scrollWidth <= el.clientWidth))
     await shot('claude')
+    await draft.fill('这是给下一轮的草稿')
+    claudeAsk = ask
+    await click('刷新会话')
+    await questionBox.getByText('Claude Code 提问', { exact: true }).waitFor()
+    assert.ok(await draft.isHidden())
+    assert.doesNotMatch(await chat.innerText(), /Type something else|to navigate/)
+    const confirmClaude = questionBox.getByRole('button', { name: '确认提交', exact: true })
+    assert.ok(await confirmClaude.isDisabled())
+    await questionBox.getByRole('radio', { name: /测试环境/ }).check()
+    assert.ok(await confirmClaude.isEnabled())
+    assert.ok((await questionInput.boundingBox()).width > 140)
+    await questionInput.fill('只在本地验证')
+    await click('刷新会话')
+    assert.equal(await questionInput.inputValue(), '只在本地验证')
+    assert.equal(claudeAsk, ask)
+    await shot('claude-question')
+    await confirmClaude.click()
+    await draft.waitFor()
+    assert.equal(await draft.inputValue(), '这是给下一轮的草稿')
+    claudeAsk = multiple
+    await click('刷新会话')
+    const units = questionBox.getByRole('checkbox', { name: /单元测试/ })
+    await units.check()
+    await questionBox.getByRole('checkbox', { name: /浏览器测试/ }).check()
+    await click('终端')
+    assert.match(await page.locator('#screen').innerText(), /space to toggle/)
+    await click('对话')
+    assert.ok(await units.isChecked())
+    assert.equal(claudeAsk, multiple)
+    assert.ok(await questionBox.evaluate((el) => el.scrollWidth <= el.clientWidth))
+    await shot('claude-multi')
+    await click('确认本题')
+    await questionBox.getByText(/单元测试, 浏览器测试/).waitFor()
+    assert.equal(claudeAsk, review)
+    await shot('claude-review')
+    await click('确认提交全部')
+    await draft.waitFor()
+    assert.equal(await draft.inputValue(), '这是给下一轮的草稿')
+    await draft.fill('')
     await checkFollowups('cc')
     await click('终端')
     assert.equal(await page.locator('#screen').innerText(), claudeScreen)

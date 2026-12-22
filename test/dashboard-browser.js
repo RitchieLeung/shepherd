@@ -17,7 +17,7 @@ try {
       ['Codex', '会话同步', 'done'],
       ['Antigravity', '设计系统', 'working'],
       ['Codex', '消息通知', 'working'],
-      ['Codex', '素材整理', 'idle'],
+      ['Claude Code', '素材整理', 'idle'],
     ].map(([agent, project, agent_status], i) => ({
       agent,
       cwd: '/work/' + project,
@@ -101,6 +101,51 @@ try {
       page.setDefaultTimeout(4000)
       page.on('pageerror', (e) => errors.push(e.message))
       const home = 'http://127.0.0.1:' + server.address().port + '/shepherd/'
+      if (width === 390) {
+        // DSH reserves a full row for its floating sidebar toggle in drawer mode.
+        const host = new URL('/host', home).href
+        await page.route(host, (route) =>
+          route.fulfill({
+            contentType: 'text/html',
+            body: `<!doctype html><meta charset="utf-8"><style>
+              body { margin:0; --dsh-frame-leading-clearance:48px }
+              main { display:flex; flex-direction:column; box-sizing:border-box; height:100dvh; padding-top:48px }
+              iframe { width:100%; height:100%; min-height:0; flex:1 1 auto; border:0 }
+              button { border:0; background:white; color:#535867; font-size:18px; position:absolute; z-index:1; left:12px; top:11px; width:28px; height:28px }
+            </style><body data-sidebar-drawer><main data-global-panel>
+            <iframe src="/shepherd/"></iframe></main><button aria-label="打开侧边栏">☰</button></body>`,
+          }),
+        )
+        await page.goto(host)
+        const panel = page.frameLocator('iframe')
+        await panel.locator('main .agentcard').first().waitFor()
+        for (const w of [374, 320, 390]) {
+          await page.setViewportSize({ width: w, height: 700 })
+          const bounds = await panel.getByRole('heading', { name: /全部 Agent/ }).boundingBox()
+          assert.ok(bounds.x >= 48 && bounds.y + bounds.height <= 50, JSON.stringify(bounds))
+          assert.ok((await panel.locator('.grouptitle').first().boundingBox()).y < 120)
+          assert.equal(
+            await panel.locator('#bottom').evaluate((el) => el.getBoundingClientRect().bottom),
+            700,
+          )
+          assert.ok(await panel.locator('main').evaluate((el) => el.scrollWidth <= el.clientWidth))
+          if (process.env.SCREENSHOTS)
+            await page.screenshot({ path: process.env.SCREENSHOTS + '/drawer' + w + '.png' })
+        }
+        await panel.getByRole('button', { name: '搜索', exact: true }).click()
+        await panel.locator('dialog[open]').waitFor()
+        await panel.getByRole('button', { name: '关闭', exact: true }).click()
+        await panel.locator('main .agentcard').filter({ hasText: '移动端布局' }).click()
+        const back = panel.getByRole('button', { name: '返回列表' })
+        assert.ok((await back.boundingBox()).x >= 40)
+        await back.click()
+        await panel.locator('.phone-title').waitFor()
+        opened.length = 0
+        await page.locator('button').click()
+        await page.setViewportSize({ width: 1000, height: 700 })
+        await page.waitForFunction(() => document.querySelector('iframe').getBoundingClientRect().top === 48)
+        await page.setViewportSize({ width, height: 844 })
+      }
       const click = (name) => page.getByRole('button', { name, exact: true }).first().click()
       const refresh = async () => {
         await page.evaluate(() => window.dispatchEvent(new Event('focus')))
@@ -184,6 +229,9 @@ try {
         assert.equal(await list.evaluate((el) => el.scrollTop), offset)
         await page.setViewportSize({ width, height: 990 })
       } else {
+        await click('DSH 空间')
+        await page.getByText('当前使用 DSH 已登录的工作空间。').waitFor()
+        await click('关闭')
         await page.setViewportSize({ width, height: 650 })
         await page.locator('main').evaluate((el) => el.scrollTo(0, el.scrollHeight))
         assert.ok(await page.locator('main').evaluate((el) => el.scrollTop > 0))
@@ -386,7 +434,7 @@ try {
           .getByText(/第 5 轮/)
           .waitFor({ timeout: 7500 })
         assert.equal(await seen.isVisible(), false)
-        await click('回到最新消息')
+        await click('有新内容，回到最新消息')
         await seen.waitFor()
         await click('记为待办')
         await page.locator('[name=followup]').fill('确认平板兼容')

@@ -40,9 +40,32 @@ async function json(req, limit = 32768) {
   } catch {}
   throw new InputError('无效的 JSON')
 }
-export function handler({ board, demo, admit, send, model, herdr, writable = (id) => !isHerdr(id) }) {
+const pairingFiles = new Map([
+  ['pair.js', 'text/javascript'],
+  ['pair.css', 'text/css'],
+  ['mountains.svg', 'image/svg+xml'],
+  ['logo.svg', 'image/svg+xml'],
+])
+
+function asset(res, name, type) {
+  const file = readFileSync(new URL('../public/' + name, import.meta.url))
+  res.writeHead(200, { 'Content-Type': type + '; charset=utf-8' })
+  res.end(file)
+}
+
+export function handler({
+  board,
+  demo,
+  admit,
+  control,
+  installer,
+  send,
+  model,
+  herdr,
+  writable = (id) => !isHerdr(id),
+}) {
   const hosted = !!admit
-  const sessions = hosted && herdr?.sessions
+  const sessions = (hosted || !!control) && herdr?.sessions
   return async (req, res) => {
     const respond = (code, data) => {
       res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' })
@@ -53,12 +76,14 @@ export function handler({ board, demo, admit, send, model, herdr, writable = (id
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'",
+      `default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors '${control ? 'none' : 'self'}'; form-action 'self'`,
     )
     try {
       if (hosted) {
         const reject = admit(req)
         if (reject !== undefined) return respond(reject, { error: '请先登录 DSH' })
+      } else if (control) {
+        control.validate(req)
       } else {
         const port = req.socket.localPort
         check(['localhost:' + port, '127.0.0.1:' + port].includes(req.headers.host), '仅限本机访问', 403)
@@ -71,23 +96,62 @@ export function handler({ board, demo, admit, send, model, herdr, writable = (id
         403,
       )
       const path = req.url.split('?')[0]
-      if (['/', '/shepherd', '/shepherd/demo'].includes(path)) {
+      if (['/', '/shepherd', '/shepherd/demo'].includes(path) && (!control || req.method === 'GET')) {
         res.writeHead(302, { location: path === '/shepherd/demo' ? '/shepherd/demo/' : '/shepherd/' })
         return res.end()
+      }
+      let key
+      if (control) {
+        res.setHeader('X-Frame-Options', 'DENY')
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
+        if (req.method === 'POST' && path === '/shepherd/api/pair') {
+          control.pair(req, res, await json(req, 256))
+          return respond(200, { ok: true })
+        }
+        if (req.method === 'GET' && path.startsWith('/shepherd/')) {
+          const name = path.slice(10)
+          if (pairingFiles.has(name)) return asset(res, name, pairingFiles.get(name))
+        }
+        key = control.session(req)
+        if (!key) {
+          if (req.method === 'GET' && path === '/shepherd/') return asset(res, 'pair.html', 'text/html')
+          return respond(401, { error: '请先配对此设备', pair: true })
+        }
+      }
+      const inputJson = async (limit) => {
+        const data = await json(req, limit)
+        // A large upload can finish after the owner has revoked this device.
+        if (control) check(key === control.session(req), '配对已失效', 401)
+        return data
+      }
+      if (control && path === '/shepherd/api/logout' && req.method === 'POST') {
+        control.logout(key, res, (await inputJson(128)).all === true)
+        return respond(200, { ok: true })
       }
       const example = path.startsWith('/shepherd/demo/')
       const db = example ? demo : board
       check(path.startsWith('/shepherd/') && db, '未找到页面', 404)
       const url = path.slice(example ? 15 : 10)
-      if (req.method === 'GET' && files.has(url)) {
-        const file = readFileSync(new URL('../public/' + (url || 'index.html'), import.meta.url))
-        res.writeHead(200, { 'Content-Type': files.get(url) + '; charset=utf-8' })
-        return res.end(file)
-      }
+      if (req.method === 'GET' && files.has(url)) return asset(res, url || 'index.html', files.get(url))
       const params = new URLSearchParams(req.url.split('?')[1])
+      if (req.method === 'POST' && (url === 'api/herdr/install/prepare' || url === 'api/herdr/install')) {
+        check(!example && !hosted && control && installer, '当前环境不支持安装 Herdr Core', 403)
+        const input = await inputJson(256)
+        if (url.endsWith('/prepare')) {
+          check(!Object.keys(input).length, '无效的请求')
+          return respond(200, installer.prepare(key))
+        }
+        return respond(200, await installer.install(key, input, () => key === control.session(req)))
+      }
+      if (url === 'api/herdr/retry' && req.method === 'POST') {
+        check(!example && herdr?.retry, '未接入 Herdr', 403)
+        check(!Object.keys(await inputJson(128)).length, '无效的请求')
+        await herdr.retry()
+        return respond(200, herdr.status)
+      }
       if ((url === 'api/workspaces' || url === 'api/launch') && req.method === 'POST') {
         check(!example && sessions && herdr.launcher, '未启用新建会话', 403)
-        const input = await json(req, 2048)
+        const input = await inputJson(2048)
         return respond(
           200,
           url === 'api/workspaces' ? await herdr.launcher.spaces() : await herdr.launcher.launch(input),
@@ -95,7 +159,7 @@ export function handler({ board, demo, admit, send, model, herdr, writable = (id
       }
       if ((url === 'api/session/prepare' || url === 'api/session/apply') && req.method === 'POST') {
         check(!example && sessions && herdr.manager, '未启用会话管理', 403)
-        const input = await json(req, 2048)
+        const input = await inputJson(2048)
         return respond(
           200,
           await (url.endsWith('/prepare') ? herdr.manager.prepare(input) : herdr.manager.apply(input)),
@@ -103,7 +167,7 @@ export function handler({ board, demo, admit, send, model, herdr, writable = (id
       }
       if (url === 'api/context' && req.method === 'POST') {
         check(!example && sessions && herdr.context, '未启用上下文概览', 403)
-        check(!Object.keys(await json(req, 128)).length, '无效的请求')
+        check(!Object.keys(await inputJson(128)).length, '无效的请求')
         return respond(200, { usage: await herdr.context() })
       }
       if (req.method === 'GET' && /^api\/preview\/[a-f0-9]{48}$/.test(url)) {
@@ -120,7 +184,7 @@ export function handler({ board, demo, admit, send, model, herdr, writable = (id
       }
       if (url === 'api/screen' && req.method === 'POST') {
         check(!example && sessions, '未启用 Herdr 会话', 403)
-        return respond(200, await sessions.read(await json(req)))
+        return respond(200, await sessions.read(await inputJson()))
       }
       if (url === 'api/conversation' && req.method === 'GET')
         return respond(200, db.conversation(params.get('session')))
@@ -139,14 +203,28 @@ export function handler({ board, demo, admit, send, model, herdr, writable = (id
           canManage: !example && !!sessions && !!herdr.manager,
           canLaunch: !example && !!sessions && !!herdr.launcher,
           herdr: !example && herdr ? herdr.status : undefined,
-          mode: example ? 'demo' : hosted ? 'dsh' : 'local',
+          coreInstall: !example && control ? installer?.state() : undefined,
+          mode: example ? 'demo' : hosted ? 'dsh' : control ? 'control' : 'local',
+          access: control?.info(key),
           canReply: example || !!send,
           model: !example && !!model,
         })
       }
       if (url === 'api/action' && req.method === 'POST') {
-        const input = await json(req, sessions && !example ? 9 * 1024 * 1024 : 32768)
-        if (['reply', 'take', 'retake', 'release', 'dismiss', 'model', 'permissions'].includes(input.op)) {
+        const input = await inputJson(sessions && !example ? 9 * 1024 * 1024 : 32768)
+        if (
+          [
+            'reply',
+            'take',
+            'retake',
+            'release',
+            'dismiss',
+            'menu',
+            'model',
+            'permissions',
+            'interact',
+          ].includes(input.op)
+        ) {
           check(required(input.session) === input.session, '无效的会话')
           if (!example && isHerdr(input.session)) {
             check(sessions, '未启用 Herdr 会话', 403)

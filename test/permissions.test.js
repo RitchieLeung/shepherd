@@ -38,7 +38,7 @@ test('Codex permissions are bound to the verified current option, exact screen a
     menu.replace('Only ask', 'Never ask'),
     menu.replace('select', 'continue'),
     menu + '\nConfirm?',
-    menu.replace(' (current)', ''),
+    menu.replace('Full Access', 'Full Access (current)'),
   ])
     assert.ok(!parsePermissions(bad, codex))
   assert.ok(!parsePermissions(menu, { agent: 'Antigravity' }))
@@ -104,4 +104,23 @@ test('native permission modes require a known empty agy or Claude input', () => 
     assert.equal(permissionMode(view, cc), mode)
     assert.ok(!permissionMode(view.replace('❯', '❯ draft'), cc))
   }
+})
+
+test('Codex custom permission profile does not mark the focused row as current', () => {
+  const custom = [
+    '  Update Model Permissions',
+    '› 1. Ask for approval  Read and edit workspace files and run commands, with approval required for internet access or',
+    '                       edits outside the workspace',
+    '  2. Approve for me    Only ask for actions detected as potentially unsafe',
+    '  3. Full Access       Use with caution: Codex can edit files outside this workspace and access the internet without',
+    '                       approval',
+    '  4. Read Only         Read workspace files, with approval required for edits or internet access',
+    '  enter select · esc back',
+  ].join('\n')
+  const parsed = parsePermissions(custom, codex)
+  assert.equal(parsed.selected, 0)
+  assert.equal(parsed.items.length, 4)
+  assert.ok(parsed.items.every((i) => !i.current))
+  assert.equal(parsePermissions(custom.replace('  4. Read Only', '  4. Unknown'), codex), undefined)
+  assert.equal(parsePermissions(custom.replace('                       approval', ''), codex), undefined)
 })

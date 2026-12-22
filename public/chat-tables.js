@@ -4,7 +4,7 @@ const ruler = /^ *[─━═]{2,}(?:(?: +|[┼╋╂╬])[─━═]{2,})+ *$/
 const vertical = /[│┃║]/
 const wide =
   /[\u1100-\u115f\u2329\u232a\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}]|\p{Emoji_Presentation}/u
-function width(text) {
+export function width(text) {
   let n = 0
   for (const ch of text) {
     if (/[\p{Mark}\p{Cf}]/u.test(ch)) continue

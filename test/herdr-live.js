@@ -1,5 +1,5 @@
 // Isolated, repeatable macOS/Linux check. No inherited HC session, user profile,
-// key or remote model. The same owner-only plugin that ships handles reads and replies.
+// key or remote model. Test either the real DSH plugin or the standalone pairing flow.
 import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createServer } from 'node:http'
@@ -13,6 +13,8 @@ import { createRequire } from 'node:module'
 import { chromium } from 'playwright'
 import { testAgy } from './agy-live.js'
 import * as plugin from '../src/plugin.js'
+import { startControl } from '../src/server.js'
+import { issueCode } from '../src/control.js'
 import { identify, coreRows } from '../src/herdr.js'
 import { exchange } from '../src/herdr-socket.js'
 import { withViewer } from '../src/herdr-media.js'
@@ -48,16 +50,16 @@ const secondary = sid + 'remote'
 const peer = async (...args) =>
   (await call('herdr-core', args, { env: { ...env, HC_SESSION: secondary }, cwd, timeout: 35000 })).stdout
 const token = 'shephtest-' + randomBytes(8).toString('hex')
-const requireDSH = createRequire(
-  join(execFileSync('npm', ['root', '-g'], { encoding: 'utf8' }).trim(), '@deepseek-ai/dsh/package.json'),
-)
-const load = (name) => import(requireDSH.resolve('@deepseek-ai/' + name))
-const { Context } = await load('cordis')
-const { WebServer } = await load('dsh-host-webserver')
-const connection = await load('dsh-client-connection')
-const ctx = new Context()
-ctx.provide('credentials', { modifyRecord: (_key, fn) => fn(undefined) })
-ctx.provide('agents', { list: () => [], get: () => undefined })
+const longFollowup =
+  token +
+  '-followup\n' +
+  JSON.stringify(
+    Array.from({ length: 25 }, (_, i) => '核对分段 ' + i + 'x'.repeat(36)),
+    null,
+    2,
+  )
+const standalone = process.argv.includes('--standalone')
+let host
 let requests = 0,
   receivedImage = false,
   receivedModel,
@@ -73,7 +75,7 @@ const fixture = createServer(async (req, res) => {
   const step = ['busy', 'queue', 'steer'].find((key) => content.some((c) => c.text === token + '-' + key))
   if (step) deliveries.push(step)
   const isPrompt = content.some((c) => c.text === '[Image #1] ' + token)
-  const prefix = '[Image #1] [Image #2] ' + token + '-followup\n附件「需求.md」：'
+  const prefix = '[Image #1] [Image #2] ' + longFollowup + '\n附件「需求.md」：'
   const file = content.find((c) => c.text?.startsWith(prefix))?.text.slice(prefix.length)
   const followup = file && file.startsWith(dir + '/') && readFileSync(file, 'utf8') === '# 远端文档'
 
@@ -112,6 +114,79 @@ const listen = async (server) => {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   return 'http://127.0.0.1:' + server.address().port
+}
+async function controlHost() {
+  const start = async (port) => {
+    const server = startControl(dir, port, { SHEPHERD_HERDR_CORE_SOCKET: socket })
+    await once(server, 'listening')
+    return server
+  }
+  let server = await start(0)
+  const port = server.address().port
+  const origin = 'http://127.0.0.1:' + port
+  const close = async () => {
+    server.close()
+    await once(server, 'close')
+  }
+  const login = async (page) => {
+    await page.goto(origin + '/shepherd/')
+    await page.getByLabel('一次性配对码').fill(issueCode(dir))
+    await page.getByRole('button', { name: '进入工作台' }).click()
+    await page.locator(':is(#header, #content) h1:visible').waitFor()
+  }
+  return {
+    origin,
+    login,
+    close,
+    async reload(page) {
+      await close()
+      server = await start(port)
+      assert.equal((await page.request.get(origin + '/shepherd/api/state')).status(), 401)
+      await login(page)
+    },
+  }
+}
+
+async function dshHost() {
+  const requireDSH = createRequire(
+    join(execFileSync('npm', ['root', '-g'], { encoding: 'utf8' }).trim(), '@deepseek-ai/dsh/package.json'),
+  )
+  const load = (name) => import(requireDSH.resolve('@deepseek-ai/' + name))
+  const { Context } = await load('cordis')
+  const { WebServer } = await load('dsh-host-webserver')
+  const connection = await load('dsh-client-connection')
+  const ctx = new Context()
+  ctx.provide('credentials', { modifyRecord: (_key, fn) => fn(undefined) })
+  ctx.provide('agents', { list: () => [], get: () => undefined })
+  await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+  await ctx.plugin(connection)
+  const origin = ctx.webServer.getOrigin()
+  ctx.webServer.register({
+    kind: 'exact',
+    path: '/',
+    handler: (req, res) => {
+      if (ctx.connection.authorizeIndex(req, res)) res.end()
+    },
+  })
+  const config = {
+    database: join(dir, 'board.sqlite'),
+    herdrOnly: true,
+    herdrCoreSocket: socket,
+    herdrSessions: true,
+  }
+  const mounted = await ctx.plugin(plugin, config)
+  return {
+    origin,
+    async login(page) {
+      const login = await page.request.get(ctx.connection.authenticatedUrl(origin), { maxRedirects: 0 })
+      assert.equal(login.status(), 303)
+    },
+    async reload() {
+      await mounted.dispose()
+      await ctx.plugin(plugin, config)
+    },
+    close: () => ctx.fiber.dispose(),
+  }
 }
 let browser,
   peerStarted = false,
@@ -204,23 +279,8 @@ exec /bin/sh -c "$1"
     return identify(socket, coreRows([record])[0])
   }
   let id = await target()
-  await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
-  await ctx.plugin(connection)
-  const origin = ctx.webServer.getOrigin()
-  ctx.webServer.register({
-    kind: 'exact',
-    path: '/',
-    handler: (req, res) => {
-      if (ctx.connection.authorizeIndex(req, res)) res.end()
-    },
-  })
-  const config = {
-    database: join(dir, 'board.sqlite'),
-    herdrOnly: true,
-    herdrCoreSocket: socket,
-    herdrSessions: true,
-  }
-  const mounted = await ctx.plugin(plugin, config)
+  host = await (standalone ? controlHost() : dshHost())
+  const { origin } = host
   browser = await chromium.launch()
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, locale: 'zh-CN' })
   page.setDefaultTimeout(12000)
@@ -231,8 +291,7 @@ exec /bin/sh -c "$1"
       data: { session: id, ...body },
     })
   assert.equal((await post({}, 'screen')).status(), 401)
-  const login = await page.request.get(ctx.connection.authenticatedUrl(origin), { maxRedirects: 0 })
-  assert.equal(login.status(), 303)
+  await host.login(page)
   const get = async () => (await page.request.get(base + 'api/state')).json()
   await eventually(async () => {
     const online = (await get()).agents.filter((a) => a.status !== 'offline')
@@ -250,7 +309,10 @@ exec /bin/sh -c "$1"
     return initial.ready && initial.canAttach && initial.text.length > 0
   })
   assert.equal(initial.ready, true)
-  console.log('Signed DSH owner opened isolated Herdr session, terminal ready')
+  console.log(
+    standalone ? 'Paired device' : 'Signed DSH owner',
+    'opened isolated Herdr session, terminal ready',
+  )
   const click = (name) => page.getByRole('button', { name, exact: true }).first().click()
   await page.goto(base + '?view=agents')
   await page.locator('main .agentcard').first().click()
@@ -322,6 +384,19 @@ exec /bin/sh -c "$1"
   assert.equal(await draft.inputValue(), '权限切换时保留草稿')
   await draft.fill('')
   console.log('Codex permission change, ownership, reopen and read-only restoration passed')
+  await draft.fill('/permissions')
+  const openSlash = responseFor('permissions')
+  await draft.press('Enter')
+  assert.ok((await openSlash).ok)
+  await permissionPanel.locator('[data-permission]').first().waitFor()
+  await page.reload()
+  await click('接管菜单')
+  await click('确认从其他页面接管')
+  await permissionPanel.locator('[data-permission]').first().waitFor()
+  await page.keyboard.press('Escape')
+  await permissionPanel.waitFor({ state: 'hidden' })
+  await page.locator('textarea:not([readonly])').waitFor()
+  console.log('Permission slash command and explicit menu recovery after reload passed')
   // Simulate a prior failed model request that pasted /model but never
   // pressed Return. Recovery must use the highlighted command only once.
   const original = await rpc('terminal.get', { terminal })
@@ -394,10 +469,56 @@ exec /bin/sh -c "$1"
   const command = await sentCommand
   assert.equal(command.command, '/status', command.error)
   await page.locator('#screen').filter({ hasText: 'Session status' }).waitFor()
+  const menuKey = async (choice) => {
+    const button = page.locator('[data-menu="' + choice + '"]')
+    await button.waitFor()
+    const response = responseFor('menu')
+    await button.click()
+    const result = await response
+    assert.ok(result.ok, result.error)
+  }
+  await menuKey('right')
   const dismissed = responseFor('dismiss')
   await click('关闭菜单')
   assert.equal((await dismissed).ok, true)
   await draft.waitFor()
+  const openCommand = async (command) => {
+    await draft.fill(command)
+    const posted = responseFor('reply')
+    await draft.press('Enter')
+    const receipt = await posted
+    assert.equal(receipt.command, command, receipt.error)
+    await page.locator('#dismissMenu').waitFor()
+  }
+  await openCommand('/diff')
+  await menuKey('pageDown')
+  await click('关闭菜单')
+  await draft.waitFor()
+  await openCommand('/review')
+  await menuKey('up')
+  await menuKey('select')
+  await page.getByLabel('自定义审查要求').waitFor()
+  await click('关闭菜单')
+  await page.locator('[data-menu=select]').waitFor()
+  await click('关闭菜单')
+  await draft.waitFor()
+  await openCommand('/rename')
+  await page.getByLabel('新会话名称').fill('测试会话')
+  await menuKey('submit')
+  await draft.waitFor()
+  await openCommand('/skills')
+  await menuKey('select')
+  await page.locator('[data-menu=insert]').waitFor()
+  await click('关闭菜单')
+  await draft.waitFor()
+  await page.locator('#modelButton:enabled').waitFor()
+  await openCommand('/skills')
+  await menuKey('select')
+  await menuKey('insert')
+  await draft.waitFor()
+  assert.match(await draft.inputValue(), /^\$[\w.:-]+ $/)
+  await draft.fill('')
+  console.log('Status tabs, diff pager, nested review and rename verified')
   await target()
   await page.locator('#picker').setInputFiles({
     name: 'test.png',
@@ -445,7 +566,7 @@ exec /bin/sh -c "$1"
     .locator('#picker')
     .setInputFiles({ name: '需求.md', mimeType: 'text/markdown', buffer: Buffer.from('# 远端文档') })
   await page.locator('.file-chip').getByText('需求.md').waitFor()
-  await draft.fill(token + '-followup')
+  await draft.fill(longFollowup)
   const following = responseFor('reply')
   await draft.press('Enter')
   const follow = await following
@@ -490,8 +611,7 @@ exec /bin/sh -c "$1"
   assert.equal((await get()).tasks.find((t) => t.id === unread.id).status, 'open')
   console.log('Native Codex compact command, draft and unread verified')
   await page.goto('about:blank')
-  await mounted.dispose()
-  await ctx.plugin(plugin, config)
+  await host.reload(page)
   await eventually(async () => (await get()).herdr.connected)
   assert.equal((await get()).tasks.find((t) => t.id === unread.id).status, 'open')
   assert.equal(requests, 1)
@@ -538,13 +658,14 @@ exec /bin/sh -c "$1"
   await testAgy({ dir, cwd, hc, remote, page, base, token })
   console.log(
     (remote ? 'Two-core remote route · ' : 'Local · ') +
-      'DSH + mobile browser + Herdr Core ' +
+      (standalone ? 'Standalone' : 'DSH') +
+      ' + mobile browser + Herdr Core ' +
       version +
       ' + Codex CLI + local fixture passed: take, send, working, ACK, history, multi-image follow-up, follow-up read receipt, new unread result, auto-release, reconnect',
   )
 } finally {
   await browser?.close()
-  await ctx.fiber.dispose()
+  await host?.close()
   fixture.close()
   if (started) await hc('server', 'stop')
   if (peerStarted) await peer('server', 'stop')

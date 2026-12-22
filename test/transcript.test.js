@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync, appendFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import * as herdr from '../src/herdr.js'
+import { pinnedTable } from './table-screens.js'
+import { transcript } from '../src/transcript.js'
 const id = '019b88dd-c322-72fe-99a7-012345678abc'
 const codex = {
   address: 't1',
@@ -20,7 +22,7 @@ test('only the foreground local Codex resume target can supply Markdown history'
   assert.equal(extract({ ...codex, foreground: { ...codex.foreground, argv: ['codex', id] } }), undefined)
   assert.equal(extract({ ...codex, foreground: { ...codex.foreground, name: 'sh' } }), undefined)
 })
-test('chat projects visible user and assistant items only, scoped and anchored to this screen', async (t) => {
+function localHistory(t) {
   const home = mkdtempSync('/tmp/shepherd-log-')
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const folder = join(home, 'sessions')
@@ -44,6 +46,60 @@ test('chat projects visible user and assistant items only, scoped and anchored t
         },
       },
     }) + '\n'
+  return { home, file, message }
+}
+
+test('local Codex restores the original table when only a pinned question and a unique answer suffix fit', async (t) => {
+  const { home, file, message } = localHistory(t)
+  const row = herdr.coreRows([codex])[0]
+  const question = '现在这几个功能可以交给大家试用了吗？'
+  const answer = [
+    '可以先试用，下面列出目前能用的功能，以及还需要配置的地方。',
+    '',
+    '| 核心能力 | 完成度 |',
+    '| --- | --- |',
+    '| 多 Agent、多机器统一管理 | ✅ |',
+    '| 工作状态、未读、待办 | ✅ |',
+    '| 独立部署并远程控制 | 🟡 需要配置 |',
+    '',
+    '### 接下来的安排',
+    '',
+    '- 先检查移动端的消息显示。',
+    '- 然后验证网络中断后能否继续收到回复。',
+    '',
+    '试用期间请记录每次需要回到终端的原因。',
+  ].join('\n')
+  const log = message('UserMessage', question) + message('AgentMessage', answer)
+  writeFileSync(file, log)
+  const expected = [
+    { role: 'user', text: question },
+    { role: 'assistant', text: answer },
+  ]
+  const [prompt, ...lines] = pinnedTable.split('\n')
+  for (const offset of [0, 3, 8]) {
+    const clipped = [prompt, ...lines.slice(offset)].join('\n')
+    assert.deepEqual(await transcript(row, clipped, home), expected)
+  }
+  for (const mismatch of [
+    pinnedTable.replace(question, '另一个会话，能不能开始试用？'),
+    pinnedTable.replace('需要配置', '无需配置'),
+    pinnedTable.replace('Ask Codex to do anything', '草稿'),
+    [prompt, ...lines.slice(12)].join('\n'),
+    '• 之前的对话\n' + pinnedTable,
+  ])
+    assert.equal(await transcript(row, mismatch, home), undefined)
+  assert.equal(await transcript({ ...row, agent_status: 'working' }, pinnedTable, home), undefined)
+  for (const previous of [
+    message('UserMessage', question),
+    message('AgentMessage', answer.slice(answer.indexOf('| 核心能力'))),
+  ]) {
+    writeFileSync(file, previous + log)
+    assert.equal(await transcript(row, pinnedTable, home), undefined)
+  }
+})
+
+test('chat projects visible user and assistant items only, scoped and anchored to this screen', async (t) => {
+  const { home, file, message } = localHistory(t)
   writeFileSync(
     file,
     message('UserMessage', '现在结果怎么样？') +
@@ -54,7 +110,6 @@ test('chat projects visible user and assistant items only, scoped and anchored t
         '**全部通过**，可以继续了。移动端与远端的回执均已核实，终端的历史和当前消息也一致。',
       ),
   )
-  const { transcript } = await import('../src/transcript.js')
   const row = herdr.coreRows([codex])[0]
   const shown =
     '• 全部通过，可以继续了。移动端与远端的回执均已核实，终端的历史和当前消息也一致。\n› Ask Codex to do anything'

@@ -1,3 +1,5 @@
+import { agySurvey } from '../public/chat-status.js'
+
 // Read only explicit context percentages in a live CLI footer. Account limits,
 // tool progress, token totals and ordinary chat text are never estimates.
 const bar = '[█░▓▒▏▎▍▌▋▊▉]+'
@@ -32,7 +34,7 @@ export function contextPercent(row, text) {
   if (!Number.isSafeInteger(row.cols) || row.cols < 20 || row.cols > 10000) return
   const divider = '─'.repeat(row.cols)
   if (row.agent === 'Antigravity') {
-    if (!lines.at(-2)?.startsWith('\uee9c ') || !lines.includes(divider)) return
+    if (!lines.at(-2)?.startsWith('\uee9c ') || (!lines.includes(divider) && !agySurvey(lines))) return
     const m = lines.at(-1).match(contextLine)
     if (m) return percent(m[1], m[2])
   }

@@ -1,6 +1,6 @@
 import { meter } from './context.js'
 import { openSession, forgetSession } from './session.js'
-import { organizeSessions } from './dashboard.js'
+import { herdrHelp, organizeSessions } from './dashboard.js'
 import { newNotices } from './notices.js'
 import paths from './icons.js'
 const $ = (s) => document.querySelector(s)
@@ -90,7 +90,7 @@ const labels = {
   stale: '过期事件',
   sent: '提交回复',
 }
-const space = { demo: '演示空间', local: '本地空间', dsh: 'DSH 空间' }
+const space = { demo: '演示空间', local: '本地空间', dsh: 'DSH 空间', control: '独立控制台' }
 const navCount = () => dashboard.inbox.length
 const agent = (id) => state.agents.find((a) => a.id === id)
 const task = (id) => state.tasks.find((t) => t.id === id)
@@ -263,11 +263,43 @@ function renderSidebar() {
   }
   $('.sidefoot').innerHTML = textBtn('settings', '偏好设置', 'settings', 'navbtn')
 }
+// DSH's drawer puts a floating sidebar toggle above the panel. Share its
+// reserved band only when both the host inset and the toggle width are known.
+function fitDrawer() {
+  const frame = window.frameElement
+  const panel = frame?.closest('[data-global-panel]')
+  if (!panel) return
+  const sync = () => {
+    const style = getComputedStyle(panel)
+    const inset = style.getPropertyValue('--dsh-frame-leading-clearance').trim()
+    const shared =
+      innerWidth <= 680 &&
+      panel.closest('[data-sidebar-drawer]') &&
+      style.paddingTop === '48px' &&
+      inset === '48px'
+    frame.style.marginTop = shared ? '-48px' : ''
+    document.body.classList.toggle('shared-header', !!shared)
+  }
+  sync()
+  new ResizeObserver(sync).observe(panel)
+}
+function pageTitle() {
+  const n =
+    page === 'inbox'
+      ? navCount()
+      : page === 'agents'
+        ? state.agents.filter((a) => a.status !== 'offline').length
+        : page === 'events'
+          ? state.eventCount
+          : state.completedCount
+  return pages[page][1] + count(n)
+}
 function header() {
   const unread = state.notices.some((n) => !n.seen)
   return `${button('sidebar', '收起或展开导航', 'panel-left', 'bare desktop')}
     <span class="crumb">工作台 ${icon('chevron-right', 14)} <b>${pages[page][1]}</b></span>
-    ${button('space', space[state.mode], '', 'mobile mobilebrand', '', `<img src="logo.svg" alt=""> Shepherd <small>${space[state.mode]}</small>`)}
+    ${button('space', space[state.mode], '', 'mobile mobilebrand', '', `<img src="logo.svg" alt=""><span>Shepherd</span><small>${space[state.mode]}</small>`)}
+    <h1 class="phone-title">${pageTitle()}</h1>
     <div class="grow"></div>
     ${button('search', '搜索', 'search', 'searchbar', '', `<span>搜索待办、Agent...</span><kbd>⌘ K</kbd>`)}
     ${button('notices', '通知中心', state.settings.quietUntil > Date.now() ? 'bell-off' : 'bell', 'bare bell', '', unread ? '<i></i>' : '')}
@@ -388,26 +420,66 @@ function agentRow(a, overview = false) {
     ${review ? '<small>' + (age(review.updated) === '刚刚' ? '刚刚' : age(review.updated) + '前') + '</small>' : ''}</span>${icon('chevron-right', 16)}`,
   )
 }
+let installingCore = false
+let installError = ''
+function coreSetup() {
+  const stage =
+    {
+      downloading: '正在下载 Herdr Core…',
+      installing: '正在校验并安装 Herdr Core…',
+      starting: '正在启动 Herdr Core…',
+    }[state.coreInstall] || (installingCore ? '正在下载 Herdr Core…' : '')
+  return `<section class="herdr-setup">
+    <h2 role="status">${stage || '连接你的 Agent'}</h2>
+    <p>${stage ? '完成后会自动连接，你可以先处理待办。' : '未检测到 Herdr。安装 Herdr Core 后，就能在这里查看和回复会话。'}</p>
+    ${!stage && installError ? `<p role="alert">${esc(installError)}</p>` : ''}
+    <div>
+      ${stage ? '' : textBtn('install-core', '安装 Herdr Core', 'arrow-down', 'btn primary')}
+      ${textBtn('page', '先用待办', 'inbox', 'btn', 'inbox')}
+    </div>
+  </section>`
+}
 function sessionList() {
   const entries = [...dashboard.byId.values()].filter((e) => !e.agent.removed)
-  return (
-    Object.entries(stages)
-      .map(([key, label]) => {
-        const rows = entries.filter((e) => e.stage === key)
-        if (!rows.length) return ''
-        if (key === 'unread') rows.sort((a, b) => b.review.updated - a.review.updated)
-        const folded = key === 'offline' ? !collapsed.has(key) : collapsed.has(key)
-        return `<section class="group session-group ${folded ? 'folded' : ''}" data-stage="${key}">
+  const groups = Object.entries(stages)
+    .map(([key, label]) => {
+      const rows = entries.filter((e) => e.stage === key)
+      if (!rows.length) return ''
+      if (key === 'unread') rows.sort((a, b) => b.review.updated - a.review.updated)
+      const folded = key === 'offline' ? !collapsed.has(key) : collapsed.has(key)
+      return `<section class="group session-group ${folded ? 'folded' : ''}" data-stage="${key}">
       <button class="grouptitle" data-do="fold" data-id="${key}" aria-expanded="${!folded}">${icon('chevron-down', 16)}<i class="dot ${key}"></i><strong>${label}</strong>${count(rows.length)}</button>
       ${folded ? '' : '<div class="agents">' + rows.map((e) => agentRow(e.agent, true)).join('') + '</div>'}
     </section>`
-      })
-      .join('') ||
+    })
+    .join('')
+  const h = state.herdr
+  const help = h && herdrHelp(h)
+  if (state.mode === 'control' && !h?.connected && (state.coreInstall || installingCore))
+    return coreSetup() + groups
+  if (help && (!h.connected || !entries.some((e) => e.stage !== 'offline'))) {
+    return (
+      `<section class="herdr-setup">
+      <h2>${esc(help.title)}</h2>
+      <p>${esc(help.message)}</p>
+      ${h.connected && state.mode === 'control' ? '<p>只装了 Core？在主机的项目目录运行 <code>~/.local/bin/herdr-core run --bg codex</code> 即可启动 Codex。</p>' : ''}
+      ${!h.connected ? '<p>连接恢复后会自动同步，待办可照常使用。</p>' : ''}
+      <div>
+        ${help.download ? `<a class="btn primary" href="${help.download}" target="_blank" rel="noopener noreferrer">下载 Herdr ${icon('arrow-up-right', 16)}</a>` : ''}
+        ${textBtn('page', '先用待办', 'inbox', 'btn', 'inbox')}
+        ${state.mode === 'local' ? '<a class="btn" href="./demo/">体验演示</a>' : ''}
+      </div>
+    </section>` + groups
+    )
+  }
+  return (
+    groups ||
     empty(
       '暂时没有连接的 Agent',
-      state.herdr
-        ? 'Herdr 中有可识别的 Agent 后，会话将在这里出现。'
-        : '接入 DSH 或导入新的事件后，会话将在这里出现。',
+      state.mode === 'local'
+        ? '需要同步会话时，在项目目录用 npm run start:herdr 启动只读看板。'
+        : '导入新的事件后，会话将在这里出现。',
+      state.mode === 'local' ? '<a href="./demo/">体验演示空间 →</a>' : '',
     )
   )
 }
@@ -423,9 +495,10 @@ function pager() {
 function herdrStatus() {
   const h = state.herdr
   if (!h || !['agents', 'inbox'].includes(page)) return ''
-  const title = h.connected ? 'Herdr 已连接' : 'Herdr 已断开'
+  if (!h.connected && page === 'agents') return ''
+  const title = h.connected ? 'Herdr 已连接' : herdrHelp(h).title
   const detail = !h.connected
-    ? '正在重连，已保留待办'
+    ? '查看说明'
     : h.source === 'desktop'
       ? '本机 ' + (h.count - h.remote) + ' · 远端 ' + h.remote
       : h.count + ' 个 Agent'
@@ -436,6 +509,8 @@ function herdrStatus() {
 }
 function titleActions() {
   if (page === 'inbox') return textBtn('create', '新建待办', 'plus', 'btn primary')
+  if (page === 'agents' && state.herdr && !state.herdr.connected)
+    return textBtn('retry-herdr', '重新检测', 'refresh-cw')
   if (page !== 'agents' || !state.canLaunch || !state.herdr?.connected)
     return textBtn('refresh', '刷新', 'refresh-cw')
   return (
@@ -449,6 +524,57 @@ function titleActions() {
     '</div>'
   )
 }
+async function installDialog(current) {
+  if (state.coreInstall !== 'ready' || installingCore) return
+  panel('安装 Herdr Core？', '<p role="status">正在检查主机环境…</p>')
+  try {
+    const { ticket, version, target } = await request('herdr/install/prepare', {})
+    if (view !== current) return
+    current.ticket = ticket
+    panel(
+      '安装 Herdr Core？',
+      `<p class="core-consent">将在<strong>运行牧羊人的电脑</strong>上下载并校验安装包，安装完成后自动启动后台服务。</p>
+      <div class="hint core-info">
+        <span>来源</span><b>releases.herdr.dev</b>
+        <span>版本</span><b>${esc(version)} · ${esc(target.replace('macos-', 'macOS ').replace('linux-', 'Linux ').replace('aarch64', 'ARM64'))}</b>
+        <span>位置</span><code>~/.local/bin/herdr-core</code>
+      </div>
+      <p class="muted core-note">仅授权本次安装和启动。无需桌面客户端。</p>`,
+      cancel() + textBtn('confirm-core', '确认安装并启动', '', 'btn primary'),
+    )
+  } catch (e) {
+    if (view === current) {
+      dismiss()
+      toast(e.message)
+      void refresh(true)
+    }
+  }
+}
+
+async function installCore() {
+  if (installingCore || view?.type !== 'install-core' || !view.ticket || !dialog.open) return
+  const ticket = view.ticket
+  dismiss()
+  installingCore = true
+  installError = ''
+  let failure
+  render()
+  try {
+    const result = await request('herdr/install', { ticket, confirm: true })
+    toast(result.connected ? 'Herdr Core 已安装并连接' : 'Herdr Core 已安装，正在等待连接。')
+  } catch (e) {
+    failure = e.status ? e.message : '连接中断，请先重新检测安装状态。'
+  } finally {
+    installingCore = false
+    await refresh(true)
+    if (failure) {
+      if (page === 'agents' && state.coreInstall === 'ready') installError = failure
+      else toast(failure)
+    }
+    render()
+  }
+}
+
 async function launchDialog(current) {
   panel('新建会话', '<p class="muted" role="status">正在读取 Herdr 工作区…</p>')
   try {
@@ -702,17 +828,10 @@ function renderNavigation() {
 function render() {
   if (!state) return
   renderNavigation()
-  const n =
-    page === 'inbox'
-      ? navCount()
-      : page === 'agents'
-        ? state.agents.filter((a) => a.status !== 'offline').length
-        : page === 'events'
-          ? state.eventCount
-          : state.completedCount
-  $('#content').innerHTML = `<div class="topline"><h1>${pages[page][1]}${count(n)}</h1>${unreadTotal()}
+  $('#content').innerHTML =
+    `<div class="board-heading"><div class="topline"><h1>${pageTitle()}</h1>${unreadTotal()}
     ${titleActions()}</div>
-    ${herdrStatus()}
+    ${herdrStatus()}</div>
     ${
       page === 'inbox'
         ? summary() +
@@ -942,6 +1061,9 @@ function openView(type, id) {
   view = { type, id, rev: t?.rev }
   const mode = state.mode
   switch (type) {
+    case 'install-core':
+      void installDialog(view)
+      break
     case 'rename':
     case 'delete':
       void manageDialog(view)
@@ -1052,7 +1174,25 @@ function openView(type, id) {
         ),
       )
       break
+    case 'devices':
+      if (mode !== 'control') return dismiss()
+      panel(
+        '已配对设备',
+        `<p>共 ${state.access.devices} 台设备已配对，本机登录有效至 ${fmt(state.access.expires, true)}。</p>
+        <p class="hint">在启动牧羊人的电脑上用 <code>shepherd pair</code> 获取新码。源码目录中用 <code>./shepherd pair</code>，通过 npm 启动时用 <code>npm run pair</code>。</p>
+        ${textBtn('logout', '退出当前设备', 'log-out', 'option')}
+        ${textBtn('revoke', '退出所有设备', 'lock-keyhole', 'option')}`,
+      )
+      break
+    case 'revoke':
+      panel(
+        '退出所有设备？',
+        '<p>所有设备都需要重新配对，未使用的配对码也会失效。Herdr 中的任务会继续运行。</p>',
+        cancel() + textBtn('logout', '确认退出', '', 'btn primary', 'all'),
+      )
+      break
     case 'space':
+      if (mode === 'control') return openView('devices')
       panel(
         '工作空间',
         mode === 'dsh'
@@ -1087,7 +1227,7 @@ function openView(type, id) {
         <p class="hint">待核对事项仅在看板展示。免打扰结束后，仍未处理的紧急事项会再次检查。</p>
         <p class="muted">模型辅助 · ${state.model ? '已配置' : '未开启，仅使用行为和事件规则'}<br>会话回复 · ${mode === 'demo' ? '模拟通道' : state.herdrSessions ? 'Herdr 自动接管，发送后归还' : state.canReply ? '已启用，需接管' : '只读'}</p>
       </form>
-      ${mode === 'dsh' ? '' : textBtn('space', '切换工作空间', 'layers', 'option desktop')}`,
+      ${mode === 'control' ? textBtn('devices', '已配对设备', 'shield-check', 'option') : mode === 'dsh' ? '' : textBtn('space', '切换工作空间', 'layers', 'option desktop')}`,
         cancel() + submit('保存设置'),
       )
       break
@@ -1159,11 +1299,28 @@ async function request(endpoint, data) {
   )
   const value = await response.json().catch(() => null)
   if (!response.ok || !value) {
+    if (response.status === 401 && (value?.pair || state?.mode === 'control')) leaveControl()
     const error = Error(value?.error || '请求失败')
     error.status = response.status
     throw error
   }
   return value
+}
+function leaveControl() {
+  document.body.hidden = true
+  location.replace('/shepherd/')
+}
+async function logout(all) {
+  if (state.mode !== 'control') return
+  busy = true
+  try {
+    await request('logout', { all })
+    leaveControl()
+  } catch (error) {
+    toast(error.message)
+  } finally {
+    busy = false
+  }
 }
 async function refresh(force = false) {
   const ticket = ++stamp
@@ -1176,6 +1333,7 @@ async function refresh(force = false) {
     const initial = !state
     const arrivals = newNotices(state?.notices, fresh.notices)
     state = fresh
+    if (initial && state.mode === 'dsh') fitDrawer()
     dashboard = organizeSessions(state)
     for (const id of usage.keys())
       if (!state.canContext || !agent(id) || agent(id).status === 'offline') usage.delete(id)
@@ -1269,6 +1427,10 @@ function click(el) {
   const { do: op, id } = el.dataset
   const t = task(id)
   switch (op) {
+    case 'confirm-core':
+      return void installCore()
+    case 'logout':
+      return void logout(id === 'all')
     case 'manage':
       return showMenu(el)
     case 'rename':
@@ -1329,6 +1491,18 @@ function click(el) {
       break
     case 'close':
       dismiss()
+      break
+    case 'retry-herdr':
+      el.disabled = true
+      void request('herdr/retry', {})
+        .then((result) => {
+          toast(result.connected ? 'Herdr 已连接' : herdrHelp(result).title)
+          return refresh(true)
+        })
+        .catch((error) => toast(error.message))
+        .finally(() => {
+          el.disabled = false
+        })
       break
     case 'refresh':
       refresh(true)
@@ -1443,6 +1617,12 @@ dialog.addEventListener('submit', async (e) => {
   change({ op, id, rev, ...values }, op === 'create' ? '已创建待办' : '已更新待办')
 })
 refresh()
+window.addEventListener('pagehide', () => {
+  if (state?.mode === 'control') document.body.hidden = true
+})
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted && state?.mode === 'control') location.reload()
+})
 setInterval(() => {
   if (!busy && !launching) refresh()
 }, 5000)

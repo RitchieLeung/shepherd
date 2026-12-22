@@ -1,4 +1,68 @@
 // Synthetic terminal rows preserve the column widths and missing separators of the CLI.
+// An alt-screen Codex viewport. Only the pinned summary and the tail of
+// the answer fit. Both the opening bullet and the first section are gone.
+export const pinnedProse = [
+  '› 本地临时存储超过 20 GiB，空间都用在哪里？',
+  '  我核查了历史发布包，发现有些版本包含测试视频。',
+  '',
+  '   文件                    大小',
+  '  ━━━━━━━━━━━━━━━━━━━━━━  ━━━━━━━',
+  '   scripts/demo.mp4        62 MB',
+  '  ──────────────────────  ───────',
+  '   scripts/测试.mp4        49 MB',
+  '  ──────────────────────  ───────',
+  '   其他视频                若干',
+  '',
+  '  部分版本单次解压就需要 262 MiB。',
+  '',
+  '  ### 3. 默认缓存配置',
+  '',
+  '  还需要检查两个目录的上限。',
+  '',
+  '   缓存类型                默认上限',
+  '  ━━━━━━━━━━━━━━━━━━━━━━  ━━━━━━━━━━',
+  '   临时文件                10 GiB',
+  '  ──────────────────────  ──────────',
+  '   依赖包                  10 GiB',
+  '',
+  '  ### 建议',
+  '',
+  '  • 先核对实际占用。',
+  '  • 清理旧的发布包。',
+  '',
+  '  缓存上限和实际占用是两个不同的数值。',
+  '',
+  '',
+  '› Ask Codex to do anything',
+  '',
+  '  GPT-5 high · Context 39% used',
+  '  ← for agents · ? for shortcuts',
+].join('\n')
+
+// A long Codex reply can scroll past its opening bullet while the question
+// stays on the first row of the viewport.
+export const pinnedTable = [
+  '› 现在这几个功能可以交给大家试用了吗？',
+  '   核心能力                    完成度',
+  '  ━━━━━━━━━━━━━━━━━━━━━━━━━━  ━━━━━━━━━━━━━━━━━',
+  '   多 Agent、多机器统一管理    ✅',
+  '  ──────────────────────────  ─────────────────',
+  '   工作状态、未读、待办        ✅',
+  '  ──────────────────────────  ─────────────────',
+  '   独立部署并远程控制          🟡 需要配置',
+  '',
+  '  ### 接下来的安排',
+  '',
+  '  • 先检查移动端的消息显示。',
+  '  • 然后验证网络中断后能否继续收到回复。',
+  '',
+  '  试用期间请记录每次需要回到终端的原因。',
+  '',
+  '› Ask Codex to do anything',
+  '  GPT-5 high · Context 39% used',
+  '  ? for shortcuts',
+].join('\n')
+
 export const codexScreen = [
   '• Review 完成，发现两个问题。',
   '',

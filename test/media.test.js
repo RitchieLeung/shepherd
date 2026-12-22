@@ -436,3 +436,106 @@ test('queue actions are scoped to live native receipts adjacent to an empty prom
     undefined,
   )
 })
+
+test('long pastes stay inline without losing a newline, indentation or a surrogate pair', () => {
+  const json = JSON.stringify(
+    Object.fromEntries(Array.from({ length: 25 }, (_, i) => ['field' + i, 'value'])),
+    null,
+    2,
+  )
+  const text = json + '\n\n' + 'a'.repeat(767) + '😀中文'.repeat(250)
+  for (const agent of ['Antigravity', 'Claude Code', 'Codex']) {
+    const row = { agent, cols: 235, rows: 52 }
+    const parts = media.pasteBatches(text, row).flat()
+    assert.ok(parts.length > 1)
+    assert.equal(parts.join(''), text)
+    for (const part of parts) {
+      assert.ok(part.isWellFormed() && part.length <= 768)
+      assert.ok(part.split('\n').length <= (agent === 'Claude Code' ? 3 : 8))
+      assert.ok(!part.endsWith('\n'))
+    }
+    assert.deepEqual(media.pasteBatches('/compact', row), [['/compact']])
+    assert.throws(() => media.pasteBatches('x\n'.repeat(64) + 'end', row), { status: 422 })
+    assert.throws(() => media.pasteBatches('字'.repeat(3000), { ...row, cols: 80, rows: 24 }), {
+      status: 422,
+    })
+  }
+})
+
+test('a folded label or a missing newline is not proof of an intact paste', () => {
+  const rule = '─'.repeat(90)
+  const agy = (s) => [rule, '> ' + s, rule, '\uee9c Neon Med │ work', 'Context ██░░░░░░░░ 20%'].join('\n')
+  const cc = (s) => [rule, '❯\u00a0' + s, rule, '  ? for shortcuts'].join('\n')
+  const codex = (s) => ['› ' + s, '', footer, hint].join('\n')
+  const text = '第一行\n第二行\n第三行'
+  for (const verify of [
+    (s) => media.matchesAgyComposer(agy(''), agy(s), text, 90),
+    (s) => media.matchesClaudeComposer(cc(''), cc(s), text, 90),
+    (s) => media.matchesComposer(codex('Ask Codex to do anything'), codex(s), text),
+  ]) {
+    assert.ok(verify('第一行\n  第二行\n  第三行'))
+    for (const bad of ['第一行第二行\n  第三行', '[Pasted text #1 +3 lines]', '第一行\n  第二行\n  第三行!'])
+      assert.equal(verify(bad), false)
+  }
+})
+
+test('scrolling editors require previously verified rows and matching overlap for this paste', () => {
+  const rule = '─'.repeat(90)
+  const lines = Array.from({ length: 27 }, (_, i) => '第' + i + '行')
+  const agy = (items, hidden = 0) =>
+    [
+      rule,
+      ...(hidden ? ['> ↑ ' + hidden + ' more lines'] : []),
+      ...items.map((s, i) => (hidden || i ? '  ' : '> ') + s),
+      rule,
+      '\uee9c Neon Med │ work',
+      'Context ██░░░░░░░░ 20%',
+    ].join('\n')
+  const cc = (items, hidden = 0) =>
+    [
+      hidden ? ('─── ↑ ' + hidden + ' more ').padEnd(90, '─') : rule,
+      ...items.map((s, i) => (hidden || i ? '  ' : '❯\u00a0') + s),
+      rule,
+      '  ? for shortcuts',
+    ].join('\n')
+  for (const [screen, match, n] of [
+    [agy, media.matchesAgyComposer, 1],
+    [cc, media.matchesClaudeComposer, 6],
+  ]) {
+    const before = screen([''])
+    const verify = (input, parts, proof) =>
+      match(before, input, parts.join('\n'), 90, screen === cc ? false : 0, proof)
+    const proof = {}
+    const last = screen(lines.slice(n), n)
+    assert.equal(verify(last, lines, proof), false)
+    const prefix = lines.slice(0, 15)
+    assert.equal(verify(screen(prefix), prefix, proof), true)
+    assert.equal(verify(last.replace('第9行', '改动'), lines, proof), false)
+    assert.equal(verify(screen(lines.slice(15), 15), lines, proof), false)
+    assert.equal(verify(last, lines, proof), true)
+    assert.equal(verify(last, lines, {}), false)
+  }
+})
+
+test('plain replies tolerate a changing usage meter but retain model, access and input checks', () => {
+  const msg = '已经执行了大半，只重试还没完成的部分'
+  const before = [blank, '', footer, hint].join('\n')
+  const after = ['› ' + msg, '', footer.replace('40%', '41%')].join('\n')
+  assert.ok(media.matchesComposer(before, after, msg))
+  for (const bad of [
+    after.replace('never', 'on-request'),
+    after.replace('medium', 'high'),
+    after.replace('code', 'demo'),
+    after.replace('只', ''),
+    after + '\n  Enter to confirm',
+  ]) {
+    assert.equal(media.matchesComposer(before, bad, msg), false)
+  }
+  const rule = '─'.repeat(80)
+  const cc = (s, n) =>
+    [rule, '❯\u00a0' + s, rule, '  Context ████░░░░░░ ' + n + '%', '  ? for shortcuts'].join('\n')
+  assert.ok(media.matchesClaudeComposer(cc('', 40), cc(msg, 41), msg, 80))
+  const agy = (s, n) =>
+    [rule, '> ' + s, rule, '\uee9c Neon Med │ work', 'Context █░░░░░░░░░ ' + n + '%'].join('\n')
+  assert.ok(media.matchesAgyComposer(agy('', 40), agy(msg, 41), msg, 80))
+})

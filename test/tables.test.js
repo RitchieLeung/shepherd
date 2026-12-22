@@ -1,12 +1,118 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { screenMessages, renderMarkdown } from '../public/chat.js'
-import { codexScreen, agyScreen } from './table-screens.js'
+import { codexScreen, agyScreen, pinnedTable, pinnedProse } from './table-screens.js'
 
 const table = (html) =>
   [...html.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].map(([, row]) =>
     [...row.matchAll(/<t[hd]>(.*?)<\/t[hd]>/g)].map(([, cell]) => cell),
   )
+
+test('Codex keeps a one-row pinned question separate at EVERY scroll offset, including ordinary prose', () => {
+  const [prompt, ...rows] = pinnedProse.split('\n')
+  const editor = rows.splice(rows.findIndex((s) => s.startsWith('›')))
+  const user = { role: 'user', text: prompt.slice(2) }
+  for (let i = 0; i < rows.length; i++) {
+    const tail = rows.slice(i)
+    const screen = [prompt, ...tail, ...editor].join('\n')
+    const messages = screenMessages(screen)
+    assert.deepEqual(messages[0], user, 'viewport offset ' + i)
+    if (!tail.some((l) => l.trim())) continue
+    assert.deepEqual(
+      messages.map((m) => m.role),
+      ['user', 'assistant'],
+    )
+    assert.match(messages[1].text, /缓存上限和实际占用/)
+  }
+  const html = renderMarkdown(screenMessages(pinnedProse)[1].text, true)
+  assert.match(html, /^<p>我核查了/)
+  assert.equal((html.match(/<table>/g) || []).length, 2)
+  assert.deepEqual(
+    table(html).filter((r) => r[1]?.endsWith('MB')),
+    [
+      ['scripts/demo.mp4', '62 MB'],
+      ['scripts/测试.mp4', '49 MB'],
+    ],
+  )
+  assert.match(html, /<h3>3\. 默认缓存配置<\/h3>/)
+  assert.match(html, /<li>先核对实际占用。<\/li>/)
+  assert.doesNotMatch(html, /<pre>|━|─/)
+})
+
+test('a pinned Codex reply can start on prose, a list, or a code fence and survive a subsequent turn', () => {
+  const editor = ['› Ask Codex to do anything', '  GPT-5 high · Context 39% used']
+  for (const rows of [
+    ['  普通段落，没有特殊标记。'],
+    ['', '  • 列表第一项', '  • 第二项'],
+    ['  ~~~text', '  › 这不是提问', '• 示例', '  ~~~'],
+    ['  跨行的回', '  复内容。', '', '  再一个段落。'],
+  ]) {
+    for (const suffix of [
+      [],
+      ['  Worked for 3s • 10:00 AM'],
+      ['• Working (3s • esc to interrupt)', '  └ Tip: hidden'],
+      ['› 追问', '  第二行问题', '', '• 这是新的回答'],
+    ]) {
+      const parsed = screenMessages(['› 第一行 第二行…', ...rows, ...suffix, ...editor].join('\r\n'))
+      assert.deepEqual(parsed[0], { role: 'user', text: '第一行 第二行…' })
+      assert.equal(parsed[1].role, 'assistant')
+      assert.doesNotMatch(parsed[1].text, /Working|hidden|Worked for/)
+      if (suffix[0]?.startsWith('›'))
+        assert.deepEqual(parsed.slice(-2), [
+          { role: 'user', text: '追问\n第二行问题' },
+          { role: 'assistant', text: '这是新的回答' },
+        ])
+    }
+  }
+})
+
+test('full Codex prompts, pasted headings, and ambiguous history fragments keep their continuations', () => {
+  const prompt = ['› 请检查下面的内容', '  ### 用户自己的标题', '', '  第二段']
+  const editor = ['› Ask Codex to do anything', '  GPT-5 high · Context 39% used']
+  for (const screen of [
+    prompt,
+    [...prompt, '', '• 这是答案', ...editor],
+    [...prompt, '', '▸ Worked for 3s • 10:00 AM', '', '• 这是答案', ...editor],
+    ['', ...prompt, ...editor],
+    ['• 更早的回答', '', ...prompt, ...editor],
+  ]) {
+    const user = screenMessages(screen.join('\n')).find((m) => m.role === 'user')
+    assert.equal(user.text, '请检查下面的内容\n### 用户自己的标题\n\n第二段')
+  }
+})
+
+test('a pinned Codex question ends before a clipped reply starting on a table header, rule or row', () => {
+  const [question, ...lines] = pinnedTable.split('\n')
+  for (const offset of [0, 1, 2, 3]) {
+    const messages = screenMessages([question, ...lines.slice(offset)].join('\n'))
+    assert.deepEqual(messages[0], { role: 'user', text: '现在这几个功能可以交给大家试用了吗？' })
+    assert.equal(messages.length, 2)
+    assert.equal(messages[1].role, 'assistant')
+    const html = renderMarkdown(messages[1].text, true)
+    if (!offset) assert.deepEqual(table(html)[0], ['核心能力', '完成度'])
+    assert.deepEqual(table(html).slice(-2), [
+      ['工作状态、未读、待办', '✅'],
+      ['独立部署并远程控制', '🟡 需要配置'],
+    ])
+    assert.doesNotMatch(html, /<pre>|━|─/)
+    assert.match(html, /<\/table>\s*<h3>接下来的安排<\/h3>/)
+    assert.match(html, /<li>先检查移动端的消息显示。<\/li>/)
+  }
+})
+
+test('Codex keeps a pasted table inside a prompt when the reply marker or code fence is visible', () => {
+  const [prompt, ...lines] = pinnedTable.split('\n')
+  const grid = lines.slice(0, 7)
+  for (const input of [
+    [...grid, '', '• 正式回答'],
+    ['  ~~~', ...grid, '  ~~~'],
+  ]) {
+    const messages = screenMessages([prompt, ...input].join('\n'))
+    assert.equal(messages[0].role, 'user')
+    assert.match(messages[0].text, /独立部署并远程控制/)
+    if (input.at(-1).startsWith('•')) assert.deepEqual(messages[1], { role: 'assistant', text: '正式回答' })
+  }
+})
 
 test('Codex puts the wrapped final character in the second column and ends before following prose', () => {
   const [answer] = screenMessages(codexScreen, 'Codex')

@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { check, InputError } from './board.js'
 import {
+  activityHint,
   emptyAgyComposer,
   emptyClaudeComposer,
   emptyComposer,
@@ -59,6 +60,7 @@ export function parsePermissions(screen, row) {
     .split('\n')
     .slice(-32)
     .filter((l) => l.trim())
+  if (activityHint(lines.at(-1))) lines.pop()
   const start = lines.findLastIndex((l) => l.trim() === 'Update Model Permissions')
   if (start < 0 || lines.at(-1).trim() !== 'enter select · esc back') return
   const items = []
@@ -82,7 +84,8 @@ export function parsePermissions(screen, row) {
   if (
     selected < 0 ||
     items.length < 2 ||
-    items.filter((i) => i.current).length !== 1 ||
+    // A custom profile need not match any preset. Focus is not a receipt.
+    items.filter((i) => i.current).length > 1 ||
     items.some((i) => options.get(i.name) !== i.detail)
   )
     return
@@ -140,9 +143,11 @@ export async function controlPermissions({ path, signal, row, verify, current, c
     }
     const parse = (s) => parsePermissions(s, row)
     const open = async (screen) => {
-      check(emptyComposer(screen), changed, 409)
-      write('\x1b[200~/permissions\x1b[201~')
-      await waitFor((s) => permissionHint(s) && matchesComposer(screen, s, '/permissions'))
+      if (!permissionHint(screen)) {
+        check(emptyComposer(screen), changed, 409)
+        write('\x1b[200~/permissions\x1b[201~')
+        await waitFor((s) => permissionHint(s) && matchesComposer(screen, s, '/permissions'))
+      }
       write('\r')
       return parse(await waitFor(parse))
     }
@@ -183,6 +188,7 @@ export async function controlPermissions({ path, signal, row, verify, current, c
     // The first receipt says "selection requested". Reopen to check the actual mode.
     const updated = await open(done)
     await close()
+    if (!updated.items.some((i) => i.current)) return { notice: '已提交权限选择，Codex 未标明当前档位。' }
     check(
       updated.items.some((i) => i.current && i.name === choice),
       unknown,

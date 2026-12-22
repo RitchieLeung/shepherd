@@ -1,0 +1,134 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+  margin: 0;
+  padding: 20px 14px;
+  background: #f8f8fc;
+  color: #202332;
+  font:
+    14px/1.65 -apple-system,
+    BlinkMacSystemFont,
+    'PingFang SC',
+    'Microsoft Yahei',
+    sans-serif;
+}
+main {
+  width: min(100%, 424px);
+  min-width: 0;
+  background: white;
+  border: 1px solid #e6e6f0;
+  border-radius: 22px;
+  overflow: hidden;
+  box-shadow:
+    0 14px 54px #30286a0b,
+    0 2px 6px #30286a05;
+  --pad: clamp(20px, 6vw, 34px);
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-left: var(--pad);
+  height: clamp(82px, 23vw, 106px);
+  background:
+    linear-gradient(90deg, #f2f0ff 10%, #f2f0ffb3 40%, transparent 70%),
+    url(mountains.svg) right bottom / cover,
+    #f2f0ff;
+  font:
+    700 21px/1 system-ui,
+    sans-serif;
+  letter-spacing: -0.8px;
+}
+form {
+  padding: 28px var(--pad) 24px;
+}
+h1 {
+  margin: 0;
+  font-size: 22px;
+  line-height: 1.4;
+}
+p {
+  margin: 9px 0 0;
+  color: #676c7f;
+}
+label {
+  display: flex;
+  justify-content: space-between;
+  margin: 24px 0 7px;
+  font-size: 13px;
+  font-weight: 600;
+}
+span {
+  font-weight: 400;
+  color: #777c8e;
+}
+input,
+button {
+  width: 100%;
+  height: 48px;
+  border-radius: 11px;
+}
+input {
+  color: #26253b;
+  border: 1px solid #d6d6e2;
+  text-align: center;
+  font:
+    500 clamp(16px, 4.8vw, 19px) ui-monospace,
+    monospace;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+}
+input::placeholder {
+  color: #aaaebd;
+}
+input:focus {
+  border-color: #7966ea;
+  box-shadow: 0 0 0 3px #f0edff;
+  outline: none;
+}
+button {
+  margin-top: 18px;
+  border: 0;
+  color: white;
+  background: #6751df;
+  font:
+    600 15px system-ui,
+    sans-serif;
+  cursor: pointer;
+}
+button:hover {
+  background: #5841cc;
+}
+button:disabled {
+  opacity: 0.65;
+}
+details {
+  margin-top: 18px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+summary {
+  text-align: center;
+  cursor: pointer;
+  list-style: none;
+  color: #6751cf;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+code {
+  white-space: nowrap;
+  color: #322864;
+}
+[role='alert'] {
+  color: #b33428;
+  font-size: 13px;
+}
+[role='alert']:empty {
+  display: none;
+}

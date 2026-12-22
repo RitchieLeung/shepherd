@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-shepherd",
-  "version": "0.6.24",
+  "version": "0.7.12",
   "description": "Shepherd 牧羊人 · 在桌面和手机上管理 Codex、Antigravity 和 Claude Code 会话与待办",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -24,7 +24,8 @@
     "docs",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "shepherd"
   ],
   "dsh": {
     "bundle": {
@@ -42,13 +43,18 @@
   "scripts": {
     "start": "node src/server.js",
     "test": "node --test test/*.test.js",
-    "test:browser": "node test/browser.js && node test/session-browser.js && node test/dashboard-browser.js && node test/manage-browser.js",
+    "test:browser": "node test/browser.js && node test/session-browser.js && node test/dashboard-browser.js && node test/manage-browser.js && node test/control-browser.js",
     "test:host": "node test/host.js",
     "capture": "node src/capture.js",
     "test:herdr": "node test/herdr-live.js",
-    "start:herdr": "SHEPHERD_HERDR_CORE_SOCKET=\"${SHEPHERD_HERDR_CORE_SOCKET:-$HOME/.local/state/herdr-core/default/default.sock}\" node src/server.js"
+    "start:herdr": "node src/server.js --herdr",
+    "start:control": "node src/server.js --control",
+    "pair": "node src/server.js --pair"
   },
   "devDependencies": {
     "playwright": "1.65.0"
+  },
+  "bin": {
+    "shepherd": "./shepherd"
   }
 }
