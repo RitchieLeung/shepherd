@@ -840,3 +840,96 @@ test('agy excludes the bottom CLI survey and its status bars, preserving the pre
     /CLI experience/,
   )
 })
+
+test('a full Shepherd file reference ends the prompt across providers even without a send receipt or reply marker', async () => {
+  const { screenMessages } = await import('../public/chat.js')
+  const { displayAttachments } = await import('../public/attachments.js')
+  const { filePrompt, fileRef } = await import('./table-screens.js')
+  for (const [agent, mark] of [
+    ['Codex', '›'],
+    ['Antigravity', '>'],
+    ['Claude Code', '❯'],
+  ]) {
+    for (const ref of [' ' + fileRef, '\n  ' + fileRef.replace('herdr-core', 'herdr-\n  core')]) {
+      const prompt = mark + ' ' + filePrompt + ref
+      const parsed = screenMessages(
+        ['之前的答案', prompt, '  这是回答', '  ### 标题', mark + ' 继续'].join('\n'),
+        agent,
+      )
+      assert.deepEqual(
+        parsed.map((m) => m.role),
+        ['assistant', 'user', 'assistant', 'user'],
+        agent,
+      )
+      assert.equal(displayAttachments(parsed[1].text), filePrompt + '\n📎 消息.txt')
+      assert.equal(parsed[2].text, '这是回答\n### 标题')
+    }
+    const second = fileRef.replaceAll('消息.txt', '补充.txt').replace('01234567', '01234568')
+    assert.equal(
+      displayAttachments(filePrompt + ' ' + fileRef + ' ' + second),
+      filePrompt + '\n📎 消息.txt\n📎 补充.txt',
+    )
+    const example = ['检查这段示例', '~~~text', fileRef, '~~~', '这还是我写的'].join('\n')
+    const copied = screenMessages(mark + ' ' + example.replaceAll('\n', '\n  '), agent)
+    assert.deepEqual(copied, [{ role: 'user', text: example }])
+    assert.equal(displayAttachments(copied[0].text), example)
+    const receipt = screenMessages(
+      ['上一回合', mark + ' 请检查', '  ### 我自己的标题', '  这是回答'].join('\n'),
+      agent,
+      2,
+      1,
+    )
+    assert.deepEqual(receipt.slice(-2), [
+      { role: 'user', text: '请检查\n### 我自己的标题' },
+      { role: 'assistant', text: '这是回答' },
+    ])
+    const question = mark + ' [Image #1]请读\n  ' + fileRef + '\n  ' + second
+    const parsed = screenMessages([question, '  答案'].join('\n'), agent)
+    assert.equal(displayAttachments(parsed[0].text), '[Image #1]请读\n📎 消息.txt\n📎 补充.txt')
+    assert.equal(parsed[1].text, '答案')
+    for (const literal of [fileRef.slice(0, -12), fileRef + ' 只是样例', '附件「普通」：/tmp/example.txt']) {
+      const messages = screenMessages([mark + ' ' + literal, '  仍是问题'].join('\n'), agent)
+      assert.equal(messages.length, 1)
+      assert.equal(displayAttachments(messages[0].text), literal + '\n仍是问题')
+    }
+  }
+})
+
+test('new conversations omit native startup artwork and the Claude reset echo without dropping replies', async () => {
+  const { screenMessages } = await import('../public/chat.js')
+  const { claudeScreen } = await import('./claude-screen.js')
+  const bar = '─'.repeat(100)
+  const agy = [
+    '      ▄▀▀▄        Antigravity CLI 1.6.1',
+    '     ▀▀▀▀▀▀       example@example.org',
+    '    ▀▀▀▀▀▀▀▀      ~/work',
+    '   ▄▀▀    ▀▀▄',
+    '  ▄▀▀      ▀▀▄',
+  ]
+  for (const [agent, header, footer, marker] of [
+    ['Antigravity', agy, [bar, '>', bar, '\uee9c Neon High │ work │ Idle', 'Context ░░░░░░░░░░ 0%'], '>'],
+    [
+      'Codex',
+      ['  >_ OpenAI Codex (v0.179.0)', '     /tmp/work', '', '        ⡟⣿⣤⣿⣿⣷', '        ⡟⣿⣤⣿⣿⣷'],
+      ['› Ask Codex to do anything', '  gpt-5 default'],
+      '›',
+    ],
+    [
+      'Claude Code',
+      [claudeScreen.split('❯ hello')[0], '❯ /clear', ''],
+      [bar, '❯ ', bar, '  ? for shortcuts'],
+      '❯',
+    ],
+  ]) {
+    assert.deepEqual(screenMessages([...header, ...footer].join('\n'), agent), [], agent)
+    assert.deepEqual(screenMessages([...header, marker + ' 你好', '● 新对话', ...footer].join('\n'), agent), [
+      { role: 'user', text: '你好' },
+      { role: 'assistant', text: '新对话' },
+    ])
+  }
+  assert.match(
+    screenMessages(['● 保留示例', ...agy].join('\n'), 'Antigravity')[0].text,
+    /example@example.org/,
+  )
+  assert.equal(screenMessages('❯ /clear\n  还有正文', 'Claude Code')[0].text, '/clear\n还有正文')
+})

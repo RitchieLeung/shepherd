@@ -1,6 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises'
+import { width } from '../public/chat-tables.js'
 import { check, InputError } from './board.js'
 import {
+  accessWarning,
   activityHint,
   emptyAgyComposer,
   emptyClaudeComposer,
@@ -55,6 +57,11 @@ export function permissionMode(screen, row) {
 // command approvals, settings editors, arbitrary names and truncated choices.
 export function parsePermissions(screen, row) {
   if (row.agent !== 'Codex') return
+  if (accessWarning(screen)) {
+    const selected = accessSelection(screen, row)
+    if (selected !== undefined) return { kind: 'permissions', fullAccess: true, selected }
+    return
+  }
   const lines = screen
     .trimEnd()
     .split('\n')
@@ -103,19 +110,54 @@ export function permissionHint(screen) {
     matchesComposer(screen, screen, '/permissions')
   )
 }
-export function fullAccessDialog(screen) {
-  const lines = screen
-    .trimEnd()
-    .split('\n')
-    .slice(-18)
-    .filter((l) => l.trim())
-  return (
-    lines.some((l) => l.includes('Enable full access?')) &&
-    lines.some((l) => l.includes('without your approval.')) &&
-    /^\s*› 1\. Yes, continue anyway +Apply full access for this session\s*$/.test(lines.at(-3)) &&
-    /^\s+2\. Cancel +Go back without enabling full access\s*$/.test(lines.at(-2)) &&
-    lines.at(-1)?.trim() === 'enter select · esc back'
+// The TUI paints this 72-column dialog over the conversation. Text from
+// the editor or prior messages may remain to either side of the warning.
+function dialogLine(line, left) {
+  if (!left) return line.trimEnd()
+  let x = 0,
+    text = ''
+  for (const ch of line) {
+    if (x >= left + 72) break
+    if (x >= left) text += ch
+    x += width(ch)
+  }
+  return text.trimEnd()
+}
+function accessSelection(screen, row) {
+  if (row && row.agent !== 'Codex') return
+  const lines = screen.trimEnd().split('\n')
+  const start = lines.findLastIndex((l) => l.includes('Enable full access?'))
+  if (start < 0) return
+  const col = width(lines[start].split('Enable full access?')[0]) - 2
+  if (col < 0 || (col && row && col !== Math.floor((row.cols - 72) / 2))) return
+  const body = []
+  let end = start
+  for (; end < Math.min(lines.length, start + 18); end++) {
+    const line = dialogLine(lines[end], col)
+    if (line === '  enter select · esc back') break
+    if (line.trim()) body.push(line)
+  }
+  if (end >= lines.length || end >= start + 18) return
+  const rest = lines
+    .slice(end + 1)
+    .join('\n')
+    .trim()
+  if (rest && !activityHint(rest) && !(col && rest.startsWith('› ') && emptyComposer(rest))) return
+  if (
+    body[0] !== '  Enable full access?' ||
+    body
+      .slice(1, -2)
+      .map((l) => l.trim())
+      .join(' ') !==
+      'When Codex runs with full access, it can edit any file on your computer and run commands with network, without your approval. Exercise caution when enabling full access. This significantly increases the risk of data loss, leaks, or unexpected behavior.'
   )
+    return
+  const yes = body.at(-2)?.match(/^([› ]) 1\. Yes, continue anyway +Apply full access for this session$/)
+  const no = body.at(-1)?.match(/^([› ]) 2\. Cancel +Go back without enabling full access$/)
+  if (yes && no && yes[1] !== no[1]) return yes[1] === '›' ? 0 : 1
+}
+export function fullAccessDialog(screen, row) {
+  return accessSelection(screen, row) === 0
 }
 
 export async function controlPermissions({ path, signal, row, verify, current, choice, confirmed }) {
@@ -162,31 +204,51 @@ export async function controlPermissions({ path, signal, row, verify, current, c
     const before = parse(initial)
     check(before, changed, 409)
     if (choice === 'cancel') return close()
-    const index = before.items.findIndex((i) => i.name === choice)
-    check(index >= 0 && confirmed === true, '请确认要变更的权限', 409)
-    if (before.items[index].current) return close()
-    const distance = index - before.selected
-    if (distance) {
-      write((distance > 0 ? '\x1b[B' : '\x1b[A').repeat(Math.abs(distance)))
-      await waitFor((s) => {
-        const now = parse(s)
-        check(now && JSON.stringify(now.items) === JSON.stringify(before.items), changed, 409)
-        return now.selected === index
-      })
-    }
-    write('\r')
-    if (choice === 'Full Access') {
-      // A newly opened, session-scoped confirmation is the only additional
-      // Enter allowed here. The operator already confirmed it in the browser.
-      const confirmation = await waitFor((s) => fullAccessDialog(s) || emptyComposer(s))
-      if (fullAccessDialog(confirmation)) {
-        check(fullAccessDialog(await current(false)), changed, 409)
-        write('\r')
+    if (before.fullAccess) {
+      check(choice === 'Full Access' && confirmed === true && before.selected === 0, changed, 409)
+      check((await current(false)) === initial, changed, 409)
+      write('\r')
+    } else {
+      const index = before.items.findIndex((i) => i.name === choice)
+      check(index >= 0 && confirmed === true, '请确认要变更的权限', 409)
+      if (before.items[index].current) return close()
+      const distance = index - before.selected
+      if (distance) {
+        write((distance > 0 ? '\x1b[B' : '\x1b[A').repeat(Math.abs(distance)))
+        await waitFor((s) => {
+          const now = parse(s)
+          check(
+            now && !now.fullAccess && JSON.stringify(now.items) === JSON.stringify(before.items),
+            changed,
+            409,
+          )
+          return now.selected === index
+        })
+      }
+      const focused = parse(await current(false))
+      check(
+        focused &&
+          !focused.fullAccess &&
+          focused.selected === index &&
+          JSON.stringify(focused.items) === JSON.stringify(before.items),
+        changed,
+        409,
+      )
+      write('\r')
+      if (choice === 'Full Access') {
+        // A newly opened, session-scoped confirmation is the only additional
+        // Enter allowed here. The operator already confirmed it in the browser.
+        const confirmation = await waitFor((s) => fullAccessDialog(s, row) || emptyComposer(s))
+        if (fullAccessDialog(confirmation, row)) {
+          check((await current(false)) === confirmation, changed, 409)
+          write('\r')
+        }
       }
     }
     const done = await waitFor(emptyComposer)
     // The first receipt says "selection requested". Reopen to check the actual mode.
     const updated = await open(done)
+    check(!updated.fullAccess, changed, 409)
     await close()
     if (!updated.items.some((i) => i.current)) return { notice: '已提交权限选择，Codex 未标明当前档位。' }
     check(

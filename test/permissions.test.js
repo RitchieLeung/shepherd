@@ -7,6 +7,8 @@ import {
   permissionHint,
 } from '../src/herdr-permissions.js'
 
+import { accessDialog as yes, centeredAccess } from './codex-question.js'
+import { emptyComposer } from '../src/herdr-media.js'
 const codex = { agent: 'Codex', cols: 100 }
 const rule = '─'.repeat(100)
 const menu = [
@@ -53,18 +55,6 @@ test('Codex permissions are bound to the verified current option, exact screen a
     assert.ok(!permissionHint(other))
 })
 test('a generic approval cannot match the scoped Full Access continuation', () => {
-  const yes = [
-    '  Enable full access?',
-    '  When Codex runs with full access, it can edit any file on your',
-    '  computer and run commands with network, without your approval.',
-    '  Exercise caution when enabling full access. This significantly',
-    '  increases the risk of data loss, leaks, or unexpected behavior.',
-    '',
-    '› 1. Yes, continue anyway  Apply full access for this session',
-    '  2. Cancel                Go back without enabling full access',
-    '',
-    '  enter select · esc back',
-  ].join('\n')
   assert.ok(fullAccessDialog(yes))
   for (const bad of [
     yes.replace('›', ' '),
@@ -123,4 +113,30 @@ test('Codex custom permission profile does not mark the focused row as current',
   assert.ok(parsed.items.every((i) => !i.current))
   assert.equal(parsePermissions(custom.replace('  4. Read Only', '  4. Unknown'), codex), undefined)
   assert.equal(parsePermissions(custom.replace('                       approval', ''), codex), undefined)
+})
+
+test('a centered confirmation covers the editor even when the editor is still visible', () => {
+  for (const cols of [120, 200]) {
+    const row = { agent: 'Codex', cols }
+    const full = centeredAccess(cols)
+    assert.equal(emptyComposer(full), false)
+    assert.equal(parsePermissions(full, row)?.fullAccess, true)
+    assert.ok(fullAccessDialog(full, row))
+    const side = centeredAccess(cols, false).replace(
+      /^ +When/m,
+      (spaces) => '› Explain this'.padEnd(spaces.length - 4) + 'When',
+    )
+    assert.ok(fullAccessDialog(side, row))
+    for (const other of [
+      full.replace('this session', 'all sessions'),
+      full.replace('without', 'with'),
+      full.replace('Cancel', 'Persist'),
+      full.replace('› Ask Codex to do anything', '› my draft'),
+      full.replace('enter select', 'enter save'),
+      full.replace('  2. Cancel', '› 2. Cancel'),
+    ]) {
+      assert.ok(!fullAccessDialog(other, row))
+      assert.ok(!emptyComposer(other))
+    }
+  }
 })

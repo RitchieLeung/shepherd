@@ -4,7 +4,7 @@
 
 ## 后台运行
 
-在 macOS 或 Linux 的源码目录运行下列命令。也可以用 `npm install -g /path/to/dsh-plugin-shepherd-0.7.12.tgz` 安装到自己的 Node.js 环境，之后可在任意目录运行 `shepherd`，省略 `./`。
+在 macOS 或 Linux 的源码目录运行下列命令。也可以用 `npm install -g /path/to/dsh-plugin-shepherd-0.9.4.tgz` 安装到自己的 Node.js 环境，之后可在任意目录运行 `shepherd`，省略 `./`。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -84,6 +84,8 @@ SHEPHERD_ORIGIN=https://shepherd.example.com ./shepherd start
 手机和电脑都打开终端打印的地址（例如 `https://shepherd.example.com/shepherd/`）。每台设备用一个新码，按需执行 `./shepherd pair`。配置后直连本机端口会被拒绝。如果出现 403，请核对域名、非默认端口和代理头。`SHEPHERD_ORIGIN` 只填 HTTPS 来源，不带路径、查询或凭据。
 
 ## 按需开放能力
+
+开启会话访问时，已登录的页面刷新状态会检查运行中的 Codex 和可能在等待提问的会话。只读取终端当前画面，不读取滚动历史。问题提醒只在内存中保留会话标识和提醒状态，不保存问题正文。此检查独立于列表用量开关。
 
 以下开关适用于 `shepherd start` 和 `npm run start:control`，默认关闭。按需在启动命令前添加。
 

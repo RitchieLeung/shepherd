@@ -33,6 +33,46 @@ function linesOf(screen) {
   return lines
 }
 
+// This modal can appear before Codex sends its first status report.
+// Match the whole screen. The installer preview is opaque and never run.
+export function codexUpdate(screen) {
+  if (typeof screen !== 'string' || screen.length > 8192) return
+  const lines = screen
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+  if (lines.length < 6 || lines.length > 18 || lines.at(-1) !== 'enter continue · esc skip') return
+  const version = lines[0].match(/^Update available · (\d+\.\d+\.\d+) → (\d+\.\d+\.\d+)$/)
+  if (!version || lines.filter((l) => l.startsWith('› ')).length !== 1) return
+  const options = lines.slice(1, -1).join('').replace(/ /g, '')
+  if (
+    !/^Releasenotes:https:\/\/github\.com\/openai\/codex\/releases\/latest›?1\.Updatenow(?:\(runs`[^`]+`\))?›?2\.Skip›?3\.Skipuntilnextversion$/.test(
+      options,
+    )
+  )
+    return
+  return { kind: 'update', start: 0, from: version[1], to: version[2] }
+}
+
+// Ctrl+C opens this modal in some Codex builds. Only offer a single
+// Enter when the selected action explicitly keeps the client open.
+export function stopDialog(screen) {
+  const lines = linesOf(screen)
+  if (lines.pop() !== 'enter select · esc back') return
+  const start = lines.findLastIndex((s) => /^(?:› )?1\. Cancel task\b/.test(s))
+  if (start < 0) return
+  const body = lines.slice(start)
+  const focus = body.filter((line) => /^› [1-3]\. /.test(line))
+  if (focus.length !== 1) return
+  const normalized = body.join('').replace('› ', '').replace(/\s/g, '')
+  if (
+    normalized !==
+    '1.CanceltaskStopthecurrenttaskandstayinCodex2.RuninbackgroundExitCodexandleavethetaskrunning3.ExitStopthecurrenttaskandexitCodex'
+  )
+    return
+  return { kind: 'stop-task', canCancel: focus[0].startsWith('› 1. ') }
+}
+
 export function terminalMenu(screen, row) {
   const lines = linesOf(screen)
   const codex = row.agent === 'Codex'

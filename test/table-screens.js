@@ -90,3 +90,15 @@ export const agyScreen = [
   '  ────────',
   '  修改范围见下文。',
 ].join('\n')
+
+export const filePrompt = '请阅读附件「消息.txt」中的消息并回复。'
+export const fileRef =
+  '附件「消息.txt」：/tmp/herdr-core/default/files/t4/shepherd-01234567-89ab-4def-8123-456789abcdef.txt'
+export const decoratedPrompt = [
+  ' '.repeat(232) + '‹',
+  '› ' + filePrompt + ' ' + fileRef,
+  ...pinnedTable.split('\n').slice(4, -3),
+  '• 还有一段回复。',
+  '• Working (8s • esc to interrupt)',
+  ...pinnedTable.split('\n').slice(-3),
+].join('\n')

@@ -962,7 +962,7 @@ select:focus {
   display: flex;
   margin-top: 10px;
 }
-.error,
+#dialog .error,
 #offline {
   background: #fff2ec;
   color: #a74332;
@@ -990,6 +990,10 @@ select:focus {
   width: max-content;
   box-shadow: 0 4px 32px #10162826;
   z-index: 5;
+}
+.in-session #toast {
+  top: calc(112px + env(safe-area-inset-top));
+  bottom: auto;
 }
 #toast button {
   background: none;
@@ -1499,6 +1503,14 @@ button.herdr-link:hover b {
 .dot.error {
   background: #e66b64;
 }
+.dot.update,
+.dot.quota {
+  background: #cc993f;
+}
+.agent-info.update .status,
+.agent-info.quota .status {
+  color: #95681e;
+}
 .dot.done {
   background: #8875ea;
 }
@@ -1603,6 +1615,13 @@ button.unread-total:hover {
 }
 .session-group[data-stage='unread'] .agents {
   border-color: #e1dcfa;
+}
+#controlReceipt {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 3px 0 7px;
 }
 #resultActions,
 #followupEditor {
@@ -1814,6 +1833,11 @@ button.unread-total:hover {
 #syncText {
   margin-inline: 6px;
 }
+#syncText.waiting {
+  display: inline;
+  margin-inline: 3px;
+  font-size: 11px;
+}
 @media (min-width: 681px) and (max-width: 1099px) {
   #syncText {
     display: none;
@@ -1892,6 +1916,24 @@ button.unread-total:hover {
   background: #faf9ff;
   overflow-wrap: anywhere;
 }
+#interaction.quota-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 14px;
+  border-color: var(--line);
+  background: #f8f9fc;
+}
+.quota-card .interaction-heading svg {
+  color: #a37b32;
+}
+.quota-card .interaction-actions {
+  flex: 1 1 220px;
+  justify-content: flex-end;
+}
 .interaction-heading,
 .interaction-actions {
   display: flex;
@@ -1920,6 +1962,10 @@ button.unread-total:hover {
 .interaction-actions {
   flex-wrap: wrap;
 }
+.interaction-actions [data-nav='skipUpdate'] + span {
+  font-size: 13px;
+  color: #686184;
+}
 .interaction-actions button {
   max-width: 100%;
   white-space: normal;
@@ -1930,8 +1976,21 @@ button.unread-total:hover {
   flex-wrap: wrap;
   font-size: 14px;
 }
-.agent-question [data-nav='back'] {
+.agy-question .interaction-actions [data-answer] {
+  flex: 1 1 100%;
+  text-align: left;
+  justify-content: flex-start;
+  line-height: 1.6;
+  padding: 10px 12px;
+}
+.agy-question [data-nav] {
+  min-height: 36px;
+  padding: 0 5px;
+}
+.agent-question [data-nav] {
   font-size: 13px;
+}
+.agent-question [data-nav]:not(.primary) {
   color: var(--purple);
 }
 #interaction.agent-question pre {
@@ -2241,20 +2300,20 @@ button.unread-total:hover {
   font-weight: 600;
   border-bottom-color: #d7d8dc;
 }
-.terminal-table td {
+.tablewrap td {
   white-space: normal;
   overflow-wrap: anywhere;
   vertical-align: top;
   min-width: 6.5em;
 }
-.terminal-table :is(th, td):last-child {
+.tablewrap :is(th, td):last-child {
   padding-right: 0;
 }
 @media (max-width: 540px) {
-  .terminal-table :is(th, td):not(:last-child) {
+  .tablewrap :is(th, td):not(:last-child) {
     padding-right: 9px;
   }
-  .terminal-table td {
+  .tablewrap td {
     min-width: 6em;
     line-height: 1.65;
   }
@@ -2467,6 +2526,24 @@ button.unread-total:hover {
   width: 35px;
   height: 35px;
   border-radius: 50%;
+}
+#interrupt {
+  margin-right: 4px;
+  background: #f2f3f6;
+  color: #282930;
+}
+#interrupt::before {
+  content: '';
+  width: 13px;
+  height: 13px;
+  background: currentColor;
+  border-radius: 3px;
+}
+#interrupt:hover:not(:disabled) {
+  background: #e7e8ee;
+}
+#interrupt:disabled {
+  color: #a6a8b3;
 }
 .chat-send svg {
   width: 20px;

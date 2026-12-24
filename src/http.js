@@ -9,6 +9,7 @@ const files = new Map(
     'app.js': 'text/javascript',
     'context.js': 'text/javascript',
     'dashboard.js': 'text/javascript',
+    'conversation.js': 'text/javascript',
     'session.js': 'text/javascript',
     'chat.js': 'text/javascript',
     'chat-status.js': 'text/javascript',
@@ -182,6 +183,10 @@ export function handler({
         })
         return res.end(result.data)
       }
+      if (url === 'api/transcript' && req.method === 'POST') {
+        check(!example && sessions?.transcript, '未启用会话记录', 403)
+        return respond(200, await sessions.transcript(await inputJson(2048)))
+      }
       if (url === 'api/screen' && req.method === 'POST') {
         check(!example && sessions, '未启用 Herdr 会话', 403)
         return respond(200, await sessions.read(await inputJson()))
@@ -190,6 +195,7 @@ export function handler({
         return respond(200, db.conversation(params.get('session')))
       if (url === 'api/history' && req.method === 'GET') return respond(200, db.history(params.get('task')))
       if (url === 'api/state' && req.method === 'GET') {
+        if (!example) await herdr?.watchQuestions?.()
         const snapshot = db.state({
           archive: Number(params.get('archive')),
           events: Number(params.get('events')),
@@ -223,6 +229,7 @@ export function handler({
             'model',
             'permissions',
             'interact',
+            'interrupt',
           ].includes(input.op)
         ) {
           check(required(input.session) === input.session, '无效的会话')
@@ -243,6 +250,7 @@ export function handler({
           if (input.op === 'take')
             check(example || (send && writable(input.session)), '只读接入未启用接管', 403)
           db.action(input)
+          if (!example && input.op === 'read') herdr?.markQuestionsRead?.()
         }
         return respond(200, { ok: true })
       }

@@ -257,3 +257,23 @@ test('the last tab cannot close a split that arrived while checking the process'
   await assert.rejects(f.apply('delete', g), { status: 409 })
   assert.equal(f.calls.length, 0)
 })
+
+test('unnamed spaces do not override a stable project with the active tab directory', async (t) => {
+  const f = fixture(t, { local: true })
+  const row = f.routes.get(f.id)
+  f.space.name = ''
+  f.tab.name = ''
+  row.location.project = 'tmp-task.Abc123'
+  await f.prepare('rename')
+  assert.equal(f.manager.project(row, 'client'), 'client')
+  f.tab.name = '客户端 agy'
+  await f.prepare('rename')
+  assert.equal(f.manager.project(row, 'workspace'), '客户端 agy')
+  f.space.name = '项目名'
+  await f.prepare('rename')
+  assert.equal(f.manager.project(row, 'workspace'), '项目名')
+  f.target.title = '会话名'
+  await f.prepare('rename')
+  assert.equal(f.manager.title(row), '会话名')
+  assert.deepEqual(f.calls, [])
+})

@@ -1,7 +1,15 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { screenMessages, renderMarkdown } from '../public/chat.js'
-import { codexScreen, agyScreen, pinnedTable, pinnedProse } from './table-screens.js'
+import {
+  codexScreen,
+  agyScreen,
+  pinnedTable,
+  pinnedProse,
+  filePrompt,
+  fileRef,
+  decoratedPrompt,
+} from './table-screens.js'
 
 const table = (html) =>
   [...html.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].map(([, row]) =>
@@ -229,4 +237,22 @@ test('short agy table rows are independent even when all columns are full', () =
     ['网页', '完成'],
     ['桌面', '完成'],
   ])
+})
+
+test('Codex scroll decoration before the pinned prompt does not turn a clipped reply into user text', () => {
+  for (const prompt of [filePrompt + ' ' + fileRef, '这次检查的结果如何？']) {
+    for (const extra of ['', '› 继续\n\n• 第二轮回复。\n']) {
+      const screen = decoratedPrompt
+        .replace(filePrompt + ' ' + fileRef, prompt)
+        .replace('• Working', extra + '• Working')
+      const messages = screenMessages(screen)
+      assert.deepEqual(messages[0], { role: 'user', text: prompt })
+      assert.equal(messages[1].role, 'assistant')
+      const html = renderMarkdown(messages[1].text, true)
+      assert.match(html, /<table>/)
+      assert.match(html, /<h3>接下来的安排<\/h3>/)
+      if (extra) assert.equal(messages.at(-2).text, '继续')
+    }
+  }
+  assert.equal(screenMessages('• 文中的符号\n  ‹\n  仍是正文')[0].text, '文中的符号\n‹\n仍是正文')
 })

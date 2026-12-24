@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { agyPrompt, selectPrompt, codexQuestion, selectCodexAnswer } from '../src/herdr-prompt.js'
 import { claudeQuestion, selectClaudeAnswer } from '../src/claude-question.js'
 import { ask, multiple, review } from './claude-question.js'
-import { toolPrompt } from './agy-prompt.js'
+import { agyForm, foldedCommand, toolPrompt } from './agy-prompt.js'
 
 const rule = '─'.repeat(76)
 import { pending, liveQuestion, blocking } from './codex-question.js'
@@ -344,4 +344,67 @@ test('Claude verifies each checkbox and Next separately, refusing surprise toggl
     else await assert.rejects(act)
     assert.deepEqual(sent, expected)
   }
+})
+
+test('AGY keeps folded commands visible and rejectable, never allowing an unseen command', async () => {
+  const source = foldedCommand()
+  for (const text of [
+    source,
+    source.replace('⋯', '…'),
+    source.slice(8),
+    source.replace('expand command ·', 'expand command\n ·'),
+  ]) {
+    const p = agyPrompt(text)
+    assert.equal(p?.hiddenLines, 2)
+    assert.equal(p.expandable, true)
+    assert.match(p.detail, /ROOT=\/tmp/)
+    assert.deepEqual(p.choices, [{ index: 3, label: '拒绝本次' }])
+  }
+  const writes = []
+  const select = (choice, after) =>
+    selectPrompt(
+      source,
+      choice,
+      (k) => writes.push(k),
+      async () => after,
+      () => writes.push('verified'),
+    )
+  for (const index of [0, 1, 2]) await assert.rejects(select(index, source))
+  assert.deepEqual(writes, [])
+  await select(3, foldedCommand(3))
+  assert.deepEqual(writes, ['\x1b[B'.repeat(3), 'verified', '\r'])
+  assert.deepEqual(
+    agyPrompt(foldedCommand(0, true)).choices.map((c) => c.index),
+    [0, 3],
+  )
+  for (const bad of [
+    source.replace('No, cancel', 'No, always deny'),
+    source.replace('2 lines hidden', 'truncated'),
+    source.replace('ROOT=', '\u202eROOT='),
+    source + '\n> draft',
+    source.replace('Run this command?', 'Another question?'),
+  ])
+    assert.equal(agyPrompt(bad), undefined)
+})
+
+test('AGY paged questions preserve progress, wrapped answers and explicit navigation only', () => {
+  const first = agyPrompt(agyForm().replace('并准备', '\n     并准备'))
+  assert.equal(first?.number, 1)
+  assert.equal(first.count, 2)
+  assert.equal(first.next, true)
+  assert.equal(first.previous, false)
+  assert.match(first.detail, /版本升级/)
+  assert.equal(first.choices.length, 3)
+  assert.match(first.choices[0].label, /并准备发布 MR/)
+  const second = agyPrompt(agyForm(2, 1))
+  assert.equal(second.number, 2)
+  assert.equal(second.previous, true)
+  assert.equal(second.next, false)
+  assert.equal(second.selected, 1)
+  const middle = agyPrompt(agyForm().replace('1/2', '2/3').replace('→ Next', '← Prev · → Next'))
+  assert.ok(middle.previous && middle.next)
+  for (const bad of ['0/2', '3/2', '1/0', '1/200', '2/2'])
+    assert.equal(agyPrompt(agyForm().replace('1/2', bad)), undefined)
+  for (const bad of ['enter Select', 'esc Skip', 'Write-in...', 'Question 1/2:', '> 1.'])
+    assert.equal(agyPrompt(agyForm().replace(bad, '')), undefined)
 })

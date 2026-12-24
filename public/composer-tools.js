@@ -8,7 +8,7 @@ const permissions = {
 export function permissionLabel(name) {
   return modes[name] || permissions[name]?.[0]
 }
-export function composerTools({ root, agent, icon, esc, chooseFile, change, closeHints }) {
+export function composerTools({ root, agent, icon, esc, chooseFile, change, reset, closeHints }) {
   const button = root.querySelector('#moreButton')
   const panel = root.querySelector('#plusMenu')
   let view = '',
@@ -35,6 +35,7 @@ export function composerTools({ root, agent, icon, esc, chooseFile, change, clos
       selected,
       menu,
       snapshot?.canPermissions,
+      snapshot?.canReset,
       snapshot?.canAttach,
       snapshot?.ready,
       mode,
@@ -48,13 +49,8 @@ export function composerTools({ root, agent, icon, esc, chooseFile, change, clos
       panel.classList.toggle('expanded', !!view && view !== 'main')
       if (!view) panel.replaceChildren()
       else if (view === 'main') {
-        const hint = snapshot?.canPermissions
-          ? mode || ''
-          : snapshot?.status === 'working'
-            ? '执行中'
-            : snapshot?.draft
-              ? '终端有输入'
-              : '暂不可用'
+        const unavailable =
+          snapshot?.status === 'working' ? '执行中' : snapshot?.draft ? '终端有输入' : '暂不可用'
         panel.innerHTML =
           '<button type="button" data-task="attach" ' +
           (snapshot?.ready && !snapshot.canAttach ? 'data-blocked' : '') +
@@ -66,10 +62,24 @@ export function composerTools({ root, agent, icon, esc, chooseFile, change, clos
           '>' +
           icon('shield-check', 18) +
           '会话权限<span class="grow"></span><small>' +
-          hint +
+          (snapshot?.canPermissions ? mode || '' : unavailable) +
           '</small>' +
           icon('chevron-right', 15) +
-          '</button>'
+          '</button>' +
+          '<button type="button" aria-label="新对话" data-task="reset" ' +
+          (snapshot?.canReset ? '' : 'data-blocked') +
+          '>' +
+          icon('message-square', 18) +
+          '新对话<span class="grow"></span><small>' +
+          (snapshot?.canReset ? '/clear' : unavailable) +
+          '</small></button>'
+      } else if (view === 'reset' || view === 'resetCommand') {
+        panel.innerHTML =
+          header('在当前窗口开始新对话？', true) +
+          '<p>将向 ' +
+          esc(agent) +
+          ' 发送 /clear，清空当前对话上下文。工作目录、网页草稿和待发附件会保留。</p>' +
+          '<button type="button" class="apply" data-task="confirmReset">确认开始新对话</button>'
       } else if (view === 'modes') {
         panel.innerHTML =
           header('会话权限', true) +
@@ -79,6 +89,16 @@ export function composerTools({ root, agent, icon, esc, chooseFile, change, clos
           esc(agent) +
           ' 的 Shift+Tab 顺序切换一次，可能放宽操作权限。</p>' +
           '<button class="apply" type="button" data-task="cycle">切换到下一模式</button>'
+      } else if (menu?.fullAccess) {
+        panel.innerHTML =
+          header('允许 Codex 完全访问？', false) +
+          '<p>仅当前会话。' +
+          permissions['Full Access'][1] +
+          ' 可能造成数据丢失或泄露，请先确认你信任当前任务。</p>' +
+          '<button type="button" data-task="close">取消，保留原权限</button>' +
+          (menu.selected === 0
+            ? '<button type="button" class="apply danger" data-task="allowAccess">确认开启完全访问</button>'
+            : '<p>终端已选中取消。请取消后重新选择权限。</p>')
       } else if (selected) {
         const danger = selected === 'Full Access'
         const [name, detail] = permissions[selected]
@@ -126,6 +146,12 @@ export function composerTools({ root, agent, icon, esc, chooseFile, change, clos
     selected = undefined
     draw()
   }
+  function askReset(fromCommand = false) {
+    if (locked || !snapshot?.canReset) return
+    closeHints()
+    show(fromCommand ? 'resetCommand' : 'reset')
+    focusFirst()
+  }
   function close() {
     if (locked) return
     if (view === 'codex') void change('cancel')
@@ -133,7 +159,7 @@ export function composerTools({ root, agent, icon, esc, chooseFile, change, clos
   }
   function back() {
     if (selected) show('codex')
-    else if (view === 'modes') show('main')
+    else if (view === 'modes' || view === 'reset') show('main')
     else return close()
     focusFirst()
   }
@@ -155,6 +181,11 @@ export function composerTools({ root, agent, icon, esc, chooseFile, change, clos
     } else if (task === 'attach') {
       show('')
       chooseFile()
+    } else if (task === 'reset') askReset()
+    else if (task === 'confirmReset' && (view === 'reset' || view === 'resetCommand') && snapshot?.canReset) {
+      const fromCommand = view === 'resetCommand'
+      show('')
+      void reset(fromCommand)
     } else if (task === 'permissions') {
       if (agent === 'Codex') {
         show('')
@@ -164,6 +195,8 @@ export function composerTools({ root, agent, icon, esc, chooseFile, change, clos
         focusFirst()
       }
     } else if (task === 'confirm' && selected) void change(selected, true)
+    else if (task === 'allowAccess' && snapshot?.modelMenu?.fullAccess && snapshot.modelMenu.selected === 0)
+      void change('Full Access', true)
     else if (task === 'cycle' && view === 'modes') {
       show('')
       void change('nextMode')
@@ -186,9 +219,11 @@ export function composerTools({ root, agent, icon, esc, chooseFile, change, clos
   }
   return {
     keys,
+    askReset,
     outside(e) {
       if (
         view &&
+        !snapshot?.modelMenu?.fullAccess &&
         !button.contains(e.target) &&
         !panel.contains(e.target) &&
         !e.target.closest('[data-do="close"], [data-do="manage"]')
@@ -204,6 +239,8 @@ export function composerTools({ root, agent, icon, esc, chooseFile, change, clos
       if (
         hidden ||
         (view === 'codex' && !opened) ||
+        ((view === 'reset' || view === 'resetCommand') &&
+          (!snap?.canReset || previous?.revision !== snap.revision)) ||
         (view === 'modes' && (!snap?.canPermissions || previous?.revision !== snap.revision))
       )
         show('')

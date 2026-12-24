@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { check, InputError } from './board.js'
@@ -44,6 +44,8 @@ export function workspaceLauncher({
   connected,
   signal,
   terminals,
+  agents,
+  panes,
   routes,
   desktop = desktopCommand,
   waitMs = 14000,
@@ -55,46 +57,86 @@ export function workspaceLauncher({
     try {
       const [{ spaces }, records] = await Promise.all([desktop(['ls'], signal), terminals()])
       const live = new Map(
-        records
-          .filter((t) => t.state === 'live' && t.reason !== 'holder_lost')
-          .map((t) => [t.address, desktopIds(t)]),
+        records.filter((t) => t.state === 'live' && t.reason !== 'holder_lost').map((t) => [t.address, t]),
       )
+      const projects = new Map(
+        agents(records)
+          .filter((r) => programs.has(r.agent) && r.agentPid && r.reported && r.report === r.agent)
+          .map((r) => [r.address, r]),
+      )
+      const layouts = new Map()
+      const machines = new Set([...live.keys()].map((address) => prefix(address).slice(0, -1)))
+      await Promise.all(
+        [...machines].map(async (machine) => {
+          try {
+            layouts.set(machine, await panes(machine || undefined))
+          } catch {
+            // A disconnected machine must not prevent launches on another one.
+          }
+        }),
+      )
+      if (machines.size && !layouts.size) throw Error('layout unavailable')
       const choices = new Map()
       for (const s of spaces) {
+        const machine = s.machine || ''
+        const layout = layouts.get(machine)
         if (
-          typeof s.id !== 'string' ||
+          !layout ||
           !s.id ||
-          typeof s.name !== 'string' ||
-          !s.name.trim() ||
-          /^[~\/\\]|^[a-z]:[\\/]/i.test(s.name.trim()) ||
+          typeof s.id !== 'string' ||
+          prefix(s.id) !== (machine ? machine + '/' : '') ||
           (s.folder && !isAbsolute(s.folder))
         )
           continue
-        const machine = s.machine || ''
         const host = machine ? '远端 ' + fingerprint([machine]).slice(0, 4) : '本机'
-        if (prefix(s.id) !== (machine ? machine + '/' : '')) continue
-        // A different Core, detached machine or stale layout is not a target.
-        if (
-          !s.tabs.some((tab) =>
-            tab.terminals.some(({ terminal }) => {
-              const t = live.get(terminal)
-              return t?.spaceId === s.id && t.tabId === tab.id
-            }),
-          )
-        )
-          continue
-        const id = fingerprint([
-          s.id,
-          s.name,
-          s.folder,
-          machine,
-          s.folder ? null : s.tabs.find((t) => t.active)?.id,
-        ])
-        choices.set(id, {
-          space: s.id,
-          folder: s.folder || undefined,
-          info: { id, name: s.name.trim().slice(0, 120), host, active: s.active === true },
-        })
+        const targets = new Map()
+        let workspace, inherited
+        for (const tab of s.tabs) {
+          for (const { terminal } of tab.terminals) {
+            const t = live.get(terminal)
+            const pane = layout.get(terminal)
+            if (!t || pane?.space !== s.id || pane.tab !== tab.id) continue
+            const ids = desktopIds(t)
+            if (ids.spaceId !== s.id || ids.tabId !== tab.id) continue
+            workspace = pane
+            if (tab.active && typeof t.cwd === 'string' && isAbsolute(t.cwd)) inherited = basename(t.cwd)
+            // 'ls' derives unnamed spaces from the active tab, while its
+            // folder is the original launch directory. Neither identifies
+            // a sibling CLI's current project. Bind the label and tab.new
+            // to the same verified directory, never a tool subprocess.
+            if (pane.spaceName !== '') continue
+            const folder = projects.get(terminal)?.cwd
+            if (!folder || folder !== t.foreground?.cwd || !isAbsolute(folder)) continue
+            const dir = basename(folder)
+            if (!dir || !validName(dir)) continue
+            const name = pane.tabName && pane.tabName !== dir ? pane.tabName + '（' + dir + '）' : dir
+            const previous = targets.get(folder)
+            if (!previous) targets.set(folder, { name, active: !!tab.active })
+            else if (tab.active) previous.active = true
+          }
+        }
+        if (!workspace) continue
+        const activeTab = s.tabs.find((t) => t.active)?.id
+        if (!targets.size) {
+          const name =
+            workspace.spaceName === ''
+              ? s.folder
+                ? basename(s.folder)
+                : inherited || '跟随当前标签页'
+              : (workspace.spaceName ?? s.name)
+          if (typeof name !== 'string' || !name.trim() || !validName(name)) continue
+          targets.set(s.folder || undefined, { name: name.trim(), active: true })
+        }
+        if (s.active && ![...targets.values()].some((t) => t.active))
+          targets.values().next().value.active = true
+        for (const [folder, { name, active }] of targets) {
+          const id = fingerprint([s.id, name, folder, machine, folder ? null : activeTab])
+          choices.set(id, {
+            space: s.id,
+            folder,
+            info: { id, name, host, active: s.active === true && active },
+          })
+        }
       }
       return { choices, live }
     } catch {
@@ -152,7 +194,7 @@ export function workspaceLauncher({
             row.spaceId === result.space &&
             row.tabId === result.tab &&
             row.agent === agent &&
-            row.report === agent
+            (row.report === agent || (agent === 'Codex' && row.update === true))
           )
             return { session }
         }

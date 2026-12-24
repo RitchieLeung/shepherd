@@ -50,6 +50,7 @@ export function codexQuestion(text, status, typed) {
     if (
       !count ||
       editor < 2 ||
+      body.slice(editor + 1, -1).some((l) => /\? (?:for )?shortcuts|← for agents/.test(l)) ||
       !/^    (?:⇧|shift\+)← to answer$/i.test(body[1]) ||
       body.slice(2, editor).some((l) => l.trim())
     )
@@ -197,19 +198,33 @@ export function agyPrompt(text) {
   const nav = lines.findLastIndex((l) => /^\s*(?:keyboard:\s*)?↑\/↓ navigate(?:\s*·|$)/i.test(l.trimEnd()))
   if (nav < 0 || lines.length - nav > 6) return
   const tail = lines.slice(nav + 1).filter((l) => l.trim())
+  let help = lines[nav].trim()
+  if (
+    /^(?:·\s*)?(?:ctrl\+g edit\/expand command(?: · ctrl\+r Review)?|ctrl\+r Review)$/.test(tail[0]?.trim())
+  )
+    help += ' ' + tail.shift().trim()
   if (tail.some((l) => !/^(?:esc to cancel\b|\uee9c |Context [█░▓▒▏▎▍▌▋▊▉]+ \d+%|─{12,}$)/i.test(l.trim())))
     return
   const divider = lines.findLastIndex((l, i) => i < nav && /^\s*─{12,}\s*$/.test(l))
-  if (divider < 1) return
-  const start = divider - 1
-  const title = lines[start].trim()
-  const menu = menus.find(([heading]) => heading.test(title))
+  if (divider < 0) return
+  const start = Math.max(0, divider - 1)
+  const title = divider ? lines[start].trim() : ''
+  const body = lines.slice(start, nav).join('\n')
+  const marker = body.match(/^ *[⋯…] \(([1-9]\d{0,5}) lines? hidden\) *$/m)
+  const expandHint = /· ctrl\+g edit\/expand command(?: · ctrl\+r Review)?$/.test(help)
+  // The title can scroll above the viewport. Only the non-approving
+  // preview can be recovered from the remaining native command cues.
+  const menu =
+    menus.find(([heading]) => heading.test(title)) ??
+    (marker && expandHint ? menus.find((m) => m[1] === 'Run this command?') : undefined)
   const question = title === 'Question'
   if (!question && !menu) return
-  const body = lines.slice(start, nav).join('\n')
+  // A native preview is sufficient to cancel or open the full command,
+  // never to run it. Keep the marker in the signed screen and on display.
+  const folded = !question && menu[1] === 'Run this command?' && marker
   if (
-    /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]|(?:truncated|lines hidden|more lines|…\s*$)/im.test(
-      body.replace(/Write-in…/g, ''),
+    /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]|(?:truncated|lines? hidden|more lines|…\s*$)/im.test(
+      (folded ? body.replace(folded[0], '') : body).replace(/Write-in…/g, ''),
     )
   )
     return
@@ -238,14 +253,35 @@ export function agyPrompt(text) {
   if (selected < 0 || options.length < 2 || new Set(options).size !== options.length) return
   const lead = lines.slice(divider + 1, first)
   while (lead.length && !lead.at(-1).trim()) lead.pop()
-  let detail, choices
+  let detail, choices, progress
   if (question) {
     const m = lead
       .join('\n')
       .trim()
-      .match(/^Question 1\/1:\s*([\s\S]+)$/)
-    if (!m || !/^Write-in(?:\.\.\.|…)$/.test(options.at(-1)) || !/enter select/i.test(lines[nav])) return
-    detail = m[1]
+      .match(/^Question ([1-9]\d?)\/([1-9]\d?):\s*([\s\S]+)$/)
+    if (
+      !m ||
+      !/^Write-in(?:\.\.\.|…)$/.test(options.at(-1)) ||
+      !/·\s*enter Select\s*·\s*esc Skip(?:\s*·\s*ctrl\+r Review)?$/i.test(help)
+    )
+      return
+    const number = Number(m[1]),
+      count = Number(m[2])
+    const next = /·\s*→ Next\s*·/i.test(help)
+    const previous = /·\s*← (?:Prev(?:ious)?|Back)\s*·/i.test(help)
+    if (
+      number > count ||
+      (next && number === count) ||
+      (previous && number === 1) ||
+      (number < count && !/[←→]/.test(help))
+    )
+      return
+    progress = { kind: 'agy-question', number, count, next, previous }
+    // Timers repaint while the user reads. Keep the actual question, options,
+    // key hints and workspace in the proof, independent of the reset clock.
+    if (/^Context .+%/.test(normalized.at(-1)))
+      normalized[normalized.length - 1] = normalized.at(-1).replace(/\(↻ [^()\n]+\)/g, '(↻)')
+    detail = m[3]
     choices = options.slice(0, -1).map((label, index) => ({ label, index }))
   } else {
     if (lead.pop()?.trim() !== menu[1]) return
@@ -265,8 +301,24 @@ export function agyPrompt(text) {
       { label: '仅允许本次', index: 0 },
       { label: '拒绝本次', index: deny },
     ]
+    if (folded) {
+      if (
+        !/^Requesting permission for:\s*\n.+/m.test(lead.join('\n')) ||
+        !detail.endsWith(folded[0].trim()) ||
+        !detail.slice(0, -folded[0].trim().length).trim()
+      )
+        return
+      choices.shift()
+    }
   }
   return {
+    ...progress,
+    ...(folded
+      ? {
+          hiddenLines: Number(folded[1]),
+          expandable: expandHint,
+        }
+      : {}),
     title: question ? '请回答问题' : menu[4],
     question,
     detail,
@@ -277,10 +329,88 @@ export function agyPrompt(text) {
   }
 }
 
+// Codex and Claude report "permission" separately from questions. Parse
+// from the footer up so a clipped command can still be declined. Never
+// forward a choice for "always allow", auto mode or policy changes.
+export function commandPrompt(text, agent) {
+  const claude = agent === 'Claude Code'
+  if (!claude && agent !== 'Codex') return
+  const lines = text.trimEnd().split('\n')
+  const footer = claude ? ' tab to amend · esc to cancel' : '  Press enter to confirm or esc to cancel'
+  if (lines.at(-1) !== footer || lines.at(-2) !== '') return
+  const normalized = lines.slice()
+  const pattern = claude ? /^ ([❯ ]) ([1-5])\. (.+)$/ : /^([› ]) ([1-5])\. (.+)$/
+  let first = lines.length - 3,
+    selected
+  const options = []
+  for (; first >= 0; first--) {
+    const m = lines[first].match(pattern)
+    if (!m) break
+    if (m[1] !== ' ') {
+      if (selected !== undefined) return
+      selected = Number(m[2]) - 1
+    }
+    normalized[first] = lines[first].replace(/[❯›]/, ' ')
+    options.unshift(m)
+  }
+  const deny = options.length - 1
+  if (selected === undefined || deny < 1 || options.some((m, i) => Number(m[2]) !== i + 1)) return
+  const policy = claude
+    ? /^Yes, and (?:always allow |switch to auto mode · )/
+    : /^Yes, and don't ask again for commands that start with .+ \(p\)$/
+  if (
+    options[0][3] !== (claude ? 'Yes' : 'Yes, proceed (y)') ||
+    options[deny][3] !== (claude ? 'No' : 'No, and tell Codex what to do differently (esc)') ||
+    options.slice(1, -1).some((m) => !policy.test(m[3]))
+  )
+    return
+  let start, content
+  if (claude) {
+    if (
+      lines[first] !== ' Do you want to proceed?' ||
+      lines[first - 1] !== '' ||
+      !/^╌{12,}$/.test(lines[first - 2])
+    )
+      return
+    start = lines.lastIndexOf(' Bash command', first - 3) - 1
+    if (start >= 0 && !/^─{12,}$/.test(lines[start])) return
+    content = lines.slice(Math.max(0, start + 2), first - 2)
+    const top = content.indexOf(lines[first - 2])
+    if (
+      start >= 0 &&
+      (top < 0 || top === content.length - 1 || !content.slice(top + 1).every((l) => /^ │( |$)/.test(l)))
+    )
+      return
+    if (top >= 0) content.splice(top, 1)
+    content = content.map((l) => l.replace(/^ │ ?/, ''))
+  } else {
+    if (lines[first] !== '' || lines[first - 1] !== '') return
+    start = lines.lastIndexOf('  Would you like to run the following command?', first - 2)
+    content = lines.slice(start + 1, first - 1)
+    if (start >= 0 && !content.some((l) => /^  \$ \S/.test(l))) return
+  }
+  const detail = content.join('\n').trim()
+  if (!detail || /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(text)) return
+  const incomplete = start < 0 || /(?:truncated|lines? hidden|more lines|…\s*$)/im.test(detail)
+  const choices = [{ index: deny, label: '拒绝本次' }]
+  if (!incomplete) choices.unshift({ index: 0, label: '仅允许本次' })
+  return {
+    kind: 'command',
+    title: '运行命令',
+    question: false,
+    start: Math.max(0, start),
+    detail,
+    selected,
+    choices,
+    incomplete,
+    identity: normalized.join('\n'),
+  }
+}
+
 // Never guess a numeric shortcut. Move the cursor, then verify the complete
 // prompt and the selected item again before sending a single Return.
-export async function selectPrompt(screen, index, write, read, commit, signal) {
-  const before = agyPrompt(screen)
+export async function selectPrompt(screen, index, write, read, commit, signal, parse = agyPrompt) {
+  const before = parse(screen)
   check(
     before?.choices.some((c) => c.index === index),
     changed,
@@ -290,7 +420,7 @@ export async function selectPrompt(screen, index, write, read, commit, signal) {
   if (distance) write((distance > 0 ? '\x1b[B' : '\x1b[A').repeat(Math.abs(distance)))
   for (let attempt = 0; attempt < 15; attempt++) {
     if (distance) await delay(100, undefined, { signal })
-    const next = agyPrompt(await read())
+    const next = parse(await read())
     check(next && before.identity === next.identity, changed, 409)
     if (next.selected === index) {
       commit()

@@ -2,6 +2,7 @@ import { documentName, imageType } from './attachments.js'
 import { composerTools, permissionLabel } from './composer-tools.js'
 import { contextControl } from './context.js'
 import { commandsFor, commandFor, effortLabel } from './commands.js'
+import { conversationStore } from './conversation.js'
 import { paintChat } from './chat.js'
 
 // Kept in this tab only. No message bodies, attachments or lease keys in storage.
@@ -49,6 +50,7 @@ export function openSession({
     `<div class="composer">
     <div id="historyBar" hidden><span role="status"></span><button id="backLive">${icon('arrow-down', 15)}回到最新</button></div>
     <details class="linked" hidden><summary></summary><div id="relatedRows"></div></details>
+    <div id="controlReceipt" class="chat-status" hidden></div>
     <div id="resultActions" hidden>
       <button id="seen" hidden>${icon('check', 15)}标为已读</button>
       <button id="remember">${icon('plus', 15)}记为待办</button>
@@ -74,7 +76,7 @@ export function openSession({
     <textarea name="reply" rows="1" aria-label="回复内容" placeholder="给 ${esc(a.name)} 发消息…" autocomplete="off" enterkeyhint="send" aria-controls="hints" aria-autocomplete="list"></textarea>
     <div class="session-actions">
     <input type="file" id="picker" hidden multiple>
-    ${supported ? '<button type="button" id="moreButton" class="chat-tool" aria-label="添加附件或修改权限" title="添加附件或修改权限" aria-expanded="false" aria-controls="plusMenu">' + icon('plus', 21) + '</button><section id="plusMenu" aria-label="附件和权限" hidden></section>' : ''}
+    ${supported ? '<button type="button" id="moreButton" class="chat-tool" aria-label="更多会话操作" title="更多会话操作" aria-expanded="false" aria-controls="plusMenu">' + icon('plus', 21) + '</button><section id="plusMenu" aria-label="更多会话操作" hidden></section>' : ''}
     ${native ? `<button type="button" id="modelButton" aria-label="切换模型" aria-expanded="false" aria-controls="modelPicker"><span>选择模型</span>${icon('chevron-down', 14)}</button>` : ''}
     <span class="grow"></span><small id="keyTip">Enter 发送 · Shift + Enter 换行</small>
     <button type="button" id="contextButton" hidden aria-expanded="false" aria-controls="contextDetails"></button>
@@ -83,6 +85,7 @@ export function openSession({
       <button type="button" id="compactContext" disabled aria-describedby="compactReason">${icon('minimize-2', 15)}压缩上下文</button>
       <small id="compactReason" hidden></small>
     </div>
+    <button id="interrupt" type="button" class="chat-send" title="停止生成 (Ctrl+C)" aria-label="停止生成" aria-keyshortcuts="Control+C" hidden></button>
     ${tool('sendReply', '发送回复', 'arrow-up', 'chat-send')}
     </div></div></div>`,
   )
@@ -95,12 +98,15 @@ export function openSession({
     raw = $('screen'),
     draft = root.querySelector('[name=reply]'),
     send = $('sendReply'),
+    interrupt = $('interrupt'),
     steer = $('steer'),
     picker = $('picker'),
     hints = $('hints'),
     modelButton = $('modelButton'),
     models = $('modelPicker'),
     attachments = $('attachments')
+  const conversation = conversationStore(session, request)
+  let chatWaiting = true
   let snap,
     displayedReview,
     editing,
@@ -108,6 +114,7 @@ export function openSession({
     relatedKey = '',
     revision,
     history = false,
+    historyTop = 0,
     historyError = '',
     syncLost = false,
     offerFile = false,
@@ -129,7 +136,6 @@ export function openSession({
     decision,
     answerDraft,
     interactionKey,
-    beforeBlock,
     modelKey = '',
     modelName = '',
     effortModel = '',
@@ -144,6 +150,7 @@ export function openSession({
       esc,
       chooseFile: () => picker.click(),
       change: changePermission,
+      reset: (fromCommand) => act(fromCommand ? 'resetCommand' : 'reset'),
       closeHints,
     })
   function note(text, error = false) {
@@ -186,14 +193,17 @@ export function openSession({
     const review = entry()?.review
     jump.hidden = latest || history
     if (jump.hidden) newContent.hidden = true
-    jump.setAttribute('aria-label', newContent.hidden ? '回到最新消息' : '有新内容，回到最新消息')
+    jump.setAttribute(
+      'aria-label',
+      newContent.hidden ? '回到最新消息' : newContent.textContent + '，回到最新消息',
+    )
     $('seen').hidden =
       !latest ||
       !displayedReview ||
       displayedReview.id !== review?.id ||
       displayedReview.rev !== review.rev ||
       !snap?.complete ||
-      !snap.text.trim() ||
+      !(terminal ? snap.text.trim() : !chatWaiting && conversation.current?.messages.length) ||
       !['idle', 'done'].includes(snap.status)
   }
   const effortNames = {
@@ -310,7 +320,7 @@ export function openSession({
   }
   function renderInteraction(locked) {
     const box = $('interaction')
-    const prompt = snap?.interaction
+    const prompt = snap?.fullAccessPending && !snap.modelMenu ? { kind: 'access' } : snap?.interaction
     box.hidden = !prompt || history || terminal
     if (!prompt || history || terminal || decision?.revision !== snap.revision) decision = undefined
     if (answerDraft?.revision !== snap?.revision) answerDraft = undefined
@@ -319,7 +329,58 @@ export function openSession({
       box.replaceChildren()
       return
     }
-    box.classList.toggle('agent-question', codex || prompt.kind === 'claude')
+    box.classList.toggle('agent-question', !!prompt.question || prompt.kind === 'claude')
+    box.classList.toggle('agy-question', prompt.kind === 'agy-question')
+    box.classList.toggle('quota-card', prompt.kind === 'quota')
+    if (prompt.kind === 'access') {
+      const key = JSON.stringify([snap.revision, snap.resumeMenu])
+      if (interactionKey !== key) {
+        menuConfirmation = undefined
+        interactionKey = key
+        box.innerHTML = `<div class="interaction-heading">${icon('shield-check', 17)}<strong>Codex 正在等待权限确认</strong></div>
+          <p>此会话正在申请完全访问。${snap.resumeMenu ? '你可以继续核对或取消。接管菜单不会授权。' : '请先核对终端和会话控制权。'}</p>
+          ${snap.resumeMenu ? `<div class="interaction-actions"><button type="button" class="btn primary" data-menu="resume">${snap.menuOwned ? '接管菜单' : '继续选择权限'}</button></div>` : ''}`
+      }
+      const button = box.querySelector('button')
+      if (button) button.disabled = !!locked
+      return
+    }
+    if (prompt.kind === 'stop-task') {
+      if (interactionKey !== snap.revision) {
+        interactionKey = snap.revision
+        box.innerHTML = `<div class="interaction-heading">${icon('square-terminal', 17)}<strong>停止当前任务？</strong></div>
+          <p>${prompt.canCancel ? '停止后会留在当前 Codex 会话，网页草稿会保留。' : '终端选中了离开会话的选项。请先返回，再点停止生成。'}</p>
+          <div class="interaction-actions"><button type="button" class="btn" data-nav="continueTask">继续执行</button>
+          ${prompt.canCancel ? '<button type="button" class="btn primary" data-nav="cancelTask">停止并留在会话</button>' : ''}</div>`
+      }
+      for (const button of box.querySelectorAll('button')) button.disabled = !!locked
+      return
+    }
+    if (prompt.kind === 'update') {
+      const key = JSON.stringify([snap.revision, prompt.sent])
+      if (interactionKey !== key) {
+        interactionKey = key
+        box.innerHTML = `<div class="interaction-heading">${icon('refresh-cw', 17)}<strong>Codex 有新版本</strong></div>
+          <p>${esc(prompt.from)} → ${esc(prompt.to)}</p>
+          <div class="interaction-actions"><button type="button" class="btn primary" data-nav="skipUpdate">${prompt.sent ? '等待 Codex 启动…' : '跳过本次更新'}</button>
+          <span>继续使用当前版本。需要升级时请在 Herdr 中操作。</span></div>`
+      }
+      box.querySelector('button').disabled = !!locked || !!prompt.sent
+      return
+    }
+    if (prompt.kind === 'quota') {
+      if (interactionKey !== snap.revision) {
+        interactionKey = snap.revision
+        box.innerHTML = `<div class="interaction-heading">${icon('clock-3', 17)}
+          <strong>预计 ${esc(prompt.reset)} 恢复额度</strong></div>
+          <div class="interaction-actions">
+            <button type="button" class="btn" data-nav="later">稍后再试</button>
+            <button type="button" class="btn primary" data-nav="switch">切换模型</button>
+          </div>`
+      }
+      for (const button of box.querySelectorAll('button')) button.disabled = !!locked
+      return
+    }
     if (prompt.kind === 'claude') return renderClaudeQuestion(box, prompt, locked)
     const key = JSON.stringify([snap.revision, decision?.index])
     if (interactionKey !== key) {
@@ -330,7 +391,9 @@ export function openSession({
       const confirm = prompt.submitAll
         ? '确认提交全部'
         : prompt.question
-          ? '确认提交'
+          ? prompt.kind === 'agy-question' && prompt.count > 1
+            ? '确认本题'
+            : '确认提交'
           : chosen?.index === 0
             ? '确认允许'
             : '确认拒绝'
@@ -344,11 +407,23 @@ export function openSession({
             )
             .join('')
       const free = !chosen && Number.isInteger(prompt.freeform)
-      const title = codex
-        ? 'Codex 提问' + (prompt.count > 1 ? ' · ' + prompt.number + ' / ' + prompt.count : '')
-        : prompt.question
-          ? 'Antigravity 需要你的选择'
-          : 'Antigravity 请求' + esc(prompt.title)
+      const title = !prompt.question
+        ? esc(a.name) + ' 请求' + esc(prompt.title)
+        : (codex ? 'Codex' : 'Antigravity') +
+          ' 提问' +
+          (prompt.count > 1 ? ' · ' + prompt.number + ' / ' + prompt.count : '')
+      const pageLinks =
+        !chosen && prompt.kind === 'agy-question' && (prompt.previous || prompt.next)
+          ? `<span class="grow"></span>${prompt.previous ? '<button type="button" data-nav="previous">上一题</button>' : ''}${prompt.next ? '<button type="button" data-nav="next">下一题</button>' : ''}`
+          : ''
+      const warning = prompt.hiddenLines
+        ? '命令已隐藏 ' +
+          prompt.hiddenLines +
+          ' 行。' +
+          (prompt.expandable ? '展开核对后再允许。' : '请在 Herdr 核对全文。')
+        : prompt.incomplete
+          ? '终端仅显示部分命令。请在 Herdr 核对全文。'
+          : ''
       box.innerHTML =
         prompt.kind === 'queued'
           ? `<div class="interaction-heading">${icon('hand', 18)}
@@ -356,10 +431,11 @@ export function openSession({
         <button type="button" class="btn primary" data-nav="open">查看问题</button></div>`
           : `<div class="interaction-heading">${icon(prompt.question ? 'hand' : 'shield-check', 19)}
         <strong>${title}</strong>
-        ${!chosen && prompt.kind === 'async' ? '<span class="grow"></span><button type="button" data-nav="back">稍后回答</button>' : ''}</div>
+        ${pageLinks}${!chosen && prompt.kind === 'async' ? '<span class="grow"></span><button type="button" data-nav="back">稍后回答</button>' : ''}</div>
         <pre>${esc(prompt.detail)}</pre>
+        ${warning ? '<p>' + esc(warning) + '</p>' : ''}
         ${chosen ? `<p aria-live="polite">已选「${esc(chosen.label)}」${prompt.question ? '' : '，不更改后续权限'}。</p>` : ''}
-        <div class="interaction-actions">${buttons}</div>
+        <div class="interaction-actions">${!chosen && prompt.expandable ? '<button type="button" class="btn primary" data-nav="expand">展开命令</button>' : ''}${buttons}</div>
         ${
           free
             ? `<div class="question-write"><input type="text" aria-label="自定义回答" placeholder="${prompt.choices.length ? '其他回答…' : '输入回答…'}" maxlength="500" autocomplete="off">
@@ -384,6 +460,8 @@ export function openSession({
   }
   $('interaction').onclick = async (e) => {
     const button = e.target.closest('button')
+    if (button?.dataset.menu && snap?.fullAccessPending && snap.resumeMenu && !terminal)
+      return menuAction(button)
     if (
       !button ||
       button.disabled ||
@@ -438,6 +516,8 @@ export function openSession({
         text,
         confirmed: true,
       })
+      if (navigation === 'skipUpdate') note('已请求跳过本次更新')
+      if (snap.interaction.kind === 'quota') menuToken = result.menuToken
       if (!navigation)
         note(
           result?.review
@@ -461,11 +541,16 @@ export function openSession({
   function renderMenuActions(locked) {
     const el = $('menuActions')
     el.hidden = history || !terminal || !(snap?.resumeMenu || snap?.menuActions?.length)
+    if (snap?.fullAccessPending && !terminal) {
+      menuRevision = snap.revision
+      el.replaceChildren()
+      return
+    }
     if (el.hidden) {
       if (!snap?.overlay) menuRevision = menuConfirmation = undefined
       return
     }
-    if (menuRevision !== snap.revision) {
+    if (menuRevision !== snap.revision || !el.childElementCount) {
       menuRevision = snap.revision
       menuConfirmation = undefined
       const labels = {
@@ -502,8 +587,8 @@ export function openSession({
     }
     for (const child of el.children) child.disabled = !!locked
   }
-  $('menuActions').onclick = async (e) => {
-    const button = e.target.closest('[data-menu]')
+  $('menuActions').onclick = (e) => menuAction(e.target.closest('[data-menu]'))
+  async function menuAction(button) {
     if (
       !button ||
       button.disabled ||
@@ -576,10 +661,19 @@ export function openSession({
     const sendable = ready || canFollowup || ((survey || resume) && !locked)
     $('skipSurvey').hidden = !survey || !!locked || !!editing || loadingFiles
     const current = entry()
-    const state = snap?.status || current?.agent.status || a.status
+    const state = snap?.fullAccessPending ? 'blocked' : snap?.status || current?.agent.status || a.status
     renderInteraction(locked || editing || loadingFiles)
-    const dot = ['idle', 'done'].includes(state) ? (current?.review ? 'unread' : 'idle') : state
-    $('agentState').innerHTML = `<i class="dot ${esc(dot)}"></i>${esc(statusLabel({ ...a, status: state }))}`
+    const pendingQuestion =
+      snap && !history && !syncLost ? !!snap.interaction?.question : !!current?.agent.pendingQuestion
+    const dot = pendingQuestion
+      ? 'attention'
+      : ['idle', 'done'].includes(state)
+        ? current?.review
+          ? 'unread'
+          : 'idle'
+        : state
+    $('agentState').innerHTML =
+      `<i class="dot ${esc(dot)}"></i>${esc(statusLabel({ ...a, status: state, pendingQuestion }))}`
     const related = current?.related || []
     const key = JSON.stringify([
       current?.agent.project,
@@ -604,16 +698,17 @@ export function openSession({
     $('followupEditor').hidden = !editing
     $('saveFollowup').textContent = editing?.conflict ? '另建待办' : '保存待办'
     $('saveFollowup').disabled = $('cancelFollowup').disabled = !!locked
-    const page = terminal && snap?.messages ? undefined : snap?.historyPage
+    const page = terminal ? snap?.historyPage : conversation.current?.historyPage
+    const noRecord = !terminal && !page?.next && !page?.reason
     const reading = history && updating
     const end = {
       start: '已到可读取的最早记录',
       partial: 'Herdr 仅返回了部分历史',
-      limit: page?.limitLines ? '已到 Herdr 全屏回读上限（' + page.limitLines + ' 行）' : '已到本次回读上限',
+      limit: '已到本次回读上限',
       working: '正在执行，空闲后可查看更早的消息',
       unavailable: 'Herdr 暂时只能读取当前屏幕',
     }[page?.reason]
-    $('historyEdge').hidden = !snap || !!snap.overlay || !!menu
+    $('historyEdge').hidden = noRecord || !snap || !!snap.overlay || !!menu || state === 'update'
     $('historyEnd').hidden = !end
     $('historyEnd').textContent = end || ''
     $('older').hidden = !!end
@@ -631,7 +726,7 @@ export function openSession({
       : historyError ||
         (page?.reason === 'working' || page?.reason === 'unavailable' ? end : '正在查看历史，已暂停更新')
     $('backLive').disabled = reading
-    $('past').hidden = history || !!end
+    $('past').hidden = noRecord || history || !!end || state === 'update'
     $('latest').hidden = !history
     for (const id of ['past', 'latest', 'reload']) $(id).disabled = !!locked || (updating && history)
     if (editing || menu || loadingFiles || !snap || snap.overlay) $('past').disabled = true
@@ -670,6 +765,8 @@ export function openSession({
     const working = state === 'working' && supported
     const previewCommand = command === '/model'
     const queue = working && !input.startsWith('/') && snap?.queue?.proof
+    interrupt.hidden = !working || !snap?.canInterrupt || history || !!menu
+    interrupt.disabled = interrupt.hidden || !!locked || !!editing || loadingFiles
     steer.hidden =
       !queue || !snap?.canFollowup || history || !!menu || !!editing || !!planned || !!other || !!stale
     const sendLabel = resume ? '继续发送' : queue ? '排队发送' : '发送回复'
@@ -686,13 +783,15 @@ export function openSession({
       !!editing ||
       !!other ||
       loadingFiles ||
-      (codex && command === '/permissions'
-        ? !snap?.canPermissions
-        : agy && command === '/effort'
-          ? !snap?.canEffort
-          : command === '/model'
-            ? !(snap?.canModel || snap?.status === 'working')
-            : !sendable || !!stale || !hasContent() || wrongTarget() || (working && input.startsWith('/')))
+      (supported && !uploads.length && commandFor(input, a.name)?.name === '/clear'
+        ? !snap?.canReset || stale
+        : codex && command === '/permissions'
+          ? !snap?.canPermissions
+          : agy && command === '/effort'
+            ? !snap?.canEffort
+            : command === '/model'
+              ? !(snap?.canModel || snap?.status === 'working')
+              : !sendable || !!stale || !hasContent() || wrongTarget() || (working && input.startsWith('/')))
     steer.disabled = steer.hidden || !canFollowup || loadingFiles
     $('plannedModel').hidden = !planned || !!menu || history || !!snap?.interaction
     $('plannedModel').querySelector('span').textContent = planned ? '已预选 ' + planned : ''
@@ -741,13 +840,15 @@ export function openSession({
             : !snap
               ? '正在同步…'
               : snap.overlay
-                ? !terminal
-                  ? '切回终端可操作菜单。'
-                  : snap.resumeMenu || snap.menuActions?.length
-                    ? ''
-                    : snap.canDismiss
-                      ? a.name + ' 菜单已打开。'
-                      : '请在 Herdr 中操作或关闭此菜单。'
+                ? snap.fullAccessPending && snap.resumeMenu
+                  ? ''
+                  : !terminal
+                    ? '切回终端可操作菜单。'
+                    : snap.resumeMenu || snap.menuActions?.length
+                      ? ''
+                      : snap.canDismiss
+                        ? a.name + ' 菜单已打开。'
+                        : '请在 Herdr 中操作或关闭此菜单。'
                 : snap.interaction
                   ? terminal
                     ? '切回对话可处理此请求。'
@@ -782,7 +883,10 @@ export function openSession({
     let guidance = hint
     if (syncLost) guidance = '同步中断，正在重试。'
     else if (!locked && !history) {
-      if (snap?.waitingEcho) guidance = '正在核对终端草稿，请稍候…'
+      if (snap?.controlsOffline) guidance = '原始消息可读，正在重新连接终端。'
+      else if (snap?.waitingEcho) guidance = '正在核对终端草稿，请稍候…'
+      else if (state === 'quota' && ready && !hint && !menu)
+        guidance = snap.canModel ? '可切换模型，或等额度恢复后再试。' : '请等额度恢复后再试。'
       else if (snap?.resumeReply)
         guidance = resume
           ? '已核对终端草稿，再次发送即可提交，不会重复粘贴。'
@@ -792,6 +896,15 @@ export function openSession({
     $('guidance').hidden = !guidance
     $('showChat').setAttribute('aria-pressed', String(!terminal))
     $('showRaw').setAttribute('aria-pressed', String(terminal))
+    const receipt = $('controlReceipt')
+    const info = snap?.receipt
+    receipt.hidden = terminal || history || !info || !!snap?.interaction
+    if (!receipt.hidden) {
+      receipt.className = 'chat-status chat-' + info.kind
+      const label = info.text + (info.detail ? ' · ' + info.detail : '')
+      if (receipt.textContent !== label) receipt.textContent = label
+    }
+    $('syncText').classList.toggle('waiting', !terminal && !history && chatWaiting && !!conversation.current)
     raw.hidden = !terminal
     chat.hidden = terminal
     updateReadingPosition()
@@ -829,7 +942,10 @@ export function openSession({
     closeHints()
     if (composing || !/^[\\/][a-z]*$/i.test(draft.value) || uploads.length) return
     const query = '/' + draft.value.slice(1).toLowerCase()
-    options = commandsFor(a.name).filter((c) => c.name.startsWith(query))
+    options = commandsFor(a.name).filter(
+      (c) => c.name.startsWith(query) || (c.name === '/clear' && '/new'.startsWith(query)),
+    )
+    if (query === '/new') return
     if (!options.length || options[0].name === query) return closeHints()
     hints.innerHTML = options
       .map(
@@ -853,12 +969,19 @@ export function openSession({
     el.scrollIntoView({ block: 'nearest' })
   }
   function updateDraft(menu = true) {
+    // Multiple edits can happen before ResizeObserver sees the smaller
+    // composer. Measure the actual reading position before layout changes.
+    const pinned = !history && feed.scrollHeight - feed.scrollTop - feed.clientHeight < 48
     if (offerFile) note('')
     if (!hasContent()) revision = undefined
     else if (!revision) revision = snap?.revision
     if (menu) suggest()
     resize()
     controls()
+    if (pinned) {
+      feed.scrollTop = feed.scrollHeight
+      updateReadingPosition()
+    }
   }
   function previews() {
     attachments.hidden = !uploads.length
@@ -972,13 +1095,20 @@ export function openSession({
       (!force && (updating || history || document.hidden))
     )
       return
-    const cursor = past && !(terminal && snap?.messages) ? snap?.historyPage?.next : undefined
+    const rawHistory = past && (history ? liveView : terminal)
+    const cursor = past
+      ? (rawHistory ? (history ? snap?.historyPage : undefined) : conversation.current?.historyPage)?.next
+      : undefined
+    if (past && !rawHistory && !cursor) return
     const n = ++serial
     let received = false
     updating = true
     const switched = history !== past
     if (switched && past) liveView = terminal
-    if (switched && !past) terminal = liveView
+    if (switched && !past) {
+      terminal = liveView
+      chatPosition = undefined
+    }
     history = past
     historyError = ''
     if (past || switched || !snap) {
@@ -991,65 +1121,105 @@ export function openSession({
       // Bind each acknowledgement to the record from before the screen read.
       // The server rejects that revision if a later turn arrived in the meantime.
       const review = entry()?.review
-      const data = await request('screen', {
-        session,
-        history: past,
-        cursor,
-        lease: leases.get(session),
-        menuToken,
-      })
+      // Native history never touches the terminal. Live controls and
+      // conversation have separate failure modes and independent sources.
+      const [screenResult, recordResult] = await Promise.allSettled([
+        past && !rawHistory
+          ? { ...snap, ready: false, historyPage: undefined }
+          : request('screen', {
+              session,
+              history: past,
+              controlsOnly: true,
+              cursor: rawHistory ? cursor : undefined,
+              lease: leases.get(session),
+              menuToken,
+            }),
+        rawHistory ? undefined : conversation.read(cursor, force || switched),
+      ])
       if (stopped || n !== serial) return
+      const fatal = (r) => r.status === 'rejected' && r.reason?.status >= 400 && r.reason.status < 500
+      if (fatal(screenResult)) throw screenResult.reason
+      if (fatal(recordResult) || (past && recordResult.status === 'rejected')) throw recordResult.reason
+      const offline = screenResult.status === 'rejected'
+      if (offline && (past || (!recordResult.value?.messages && !conversation.current)))
+        throw screenResult.reason
+      const data = offline
+        ? { text: '', controlsOffline: true, complete: false, ready: false, status: a.status }
+        : screenResult.value
+      const previousRecord = conversation.current
+      const records = rawHistory ? conversation.current : conversation.accept(recordResult.value, past)
+      chatWaiting = !records || !!records.waiting
       received = true
       const content = terminal ? raw : chat
       const height = content.offsetHeight
       const top = feed.scrollTop
-      if (past && data.historyPage?.prepend) {
-        if (data.messages) data.messages = [...data.messages, ...snap.messages]
-        else data.text += snap.text
-      }
+      if (rawHistory && data.historyPage?.prepend) data.text += snap.text
       const follow = (force && !keepPosition) || !snap || feed.scrollHeight - top - feed.clientHeight < 48
-      syncLost = false
+      const reconnecting = syncLost
+      syncLost = offline
       if (data.waitingEcho || data.resumeReply) {
         if (!snap?.waitingEcho && !snap?.resumeReply) note('')
-      } else if (!past && !data.mine && !data.pending) leases.delete(session)
+      } else if (!past && !data.controlsOffline && !data.mine && !data.pending) leases.delete(session)
       if (data.model) modelName = data.model
-      if (!past && data.status === 'blocked' && beforeBlock === undefined) {
-        beforeBlock = terminal
-        terminal = !data.interaction
-        closeHints()
-      } else if (!past && data.status !== 'blocked' && beforeBlock !== undefined) {
-        terminal = beforeBlock
-        beforeBlock = undefined
-      } else if (!past && data.status === 'blocked' && !!data.interaction !== !!snap?.interaction)
-        terminal = !data.interaction
-      if (data.overlay && !data.modelMenu) terminal = true
+      if (data.interaction?.kind === 'stop-task' && snap?.interaction?.kind !== 'stop-task') terminal = false
+      if (data.status === 'update' && snap?.status !== 'update') terminal = false
+      if (data.fullAccessPending) {
+        if (!snap?.fullAccessPending || data.modelMenu) terminal = false
+        if (!snap?.fullAccessPending) note('')
+      } else if (data.overlay && !data.modelMenu) terminal = true
       else if (snap?.overlay && !snap?.modelMenu) terminal = false
+      if (!snap && !past && !switched && !revision && hasContent() && data.ready) revision = data.revision
+      if (
+        !past &&
+        !switched &&
+        !chatWaiting &&
+        records?.sourceId &&
+        records.sourceId === previousRecord?.sourceId &&
+        records.recordId === previousRecord.recordId &&
+        data.draftContext &&
+        data.draftContext === snap?.draftContext &&
+        revision &&
+        revision === snap.revision &&
+        snap.ready &&
+        data.ready &&
+        !reconnecting
+      )
+        revision = data.revision
       snap = data
       if (!past) updateContext(data.contextUsed)
       displayedReview = past || data.overlay ? undefined : review
       const rawChanged = raw.textContent !== data.text.trimEnd()
       if (rawChanged) raw.textContent = data.text.trimEnd()
-      let visible = data
-      if (data.interaction) {
-        const lines = data.text.split('\n')
-        const { kind, start } = data.interaction
-        if (kind === 'queued') lines.splice(start, 3)
-        else lines.splice(start)
-        visible = { ...data, text: lines.join('\n') }
-      }
-      const key = JSON.stringify(visible.messages || [visible.text, visible.echoedRows])
-      if (data.modelMenu && !painted) chat.textContent = '请选择一项或关闭菜单，返回对话。'
+      const key = records?.messages
+        ? JSON.stringify(records.messages)
+        : 'pending:' + !!data.text + ':' + recordResult.status
       let changed = false,
         restore
-      if (!data.modelMenu && painted !== key) {
+      if (!rawHistory && painted !== key) {
         if (!past && !follow && top > 0 && !terminal && !chat.hidden) restore = readingAnchor()
         painted = key
-        if (data.interaction && !visible.text.trim() && !visible.messages) chat.replaceChildren()
-        else changed = paintChat(chat, visible, { icon, esc, notify: note, agent: a.name })
+        if (!records?.messages) {
+          const reason =
+            recordResult.status === 'rejected' ? '暂时无法读取原始消息' : '未能核对这个窗口的原始消息'
+          chat.innerHTML = `<div class="chat-empty"><p>${reason}，正在自动重试。</p>
+            ${data.text ? '<button type="button" class="btn" id="viewTerminal">查看实时终端</button>' : ''}
+            <button type="button" class="btn" id="retryTranscript">重新同步</button></div>`
+          if (data.text) $('viewTerminal').onclick = () => $('showRaw').click()
+          $('retryTranscript').onclick = () => $('reload').click()
+        } else changed = paintChat(chat, records.messages, { icon, esc, notify: note, agent: a.name })
       }
-      $('syncText').textContent = past ? '历史记录' : data.messages ? '原始消息' : '终端同步'
-      if (!past && !follow && (terminal ? rawChanged : changed)) newContent.hidden = false
-      show(terminal, !past && follow)
+      $('syncText').textContent = past ? '历史记录' : chatWaiting ? '同步中…' : '原始消息'
+      newContent.textContent = data.interaction?.question ? '有问题待回答' : '有新内容'
+      if (!past && !follow && (data.interaction?.question || (terminal ? rawChanged : changed)))
+        newContent.hidden = false
+      show(
+        terminal,
+        !past &&
+          follow &&
+          (terminal
+            ? rawChanged
+            : changed || switched || (force && !keepPosition) || !!data.interaction || !!data.receipt),
+      )
       restore?.()
       if (past) {
         // Open just above the first live row. Subsequent pages should not
@@ -1072,6 +1242,7 @@ export function openSession({
         return
       }
       snap = undefined
+      conversation.clear()
       painted = ''
       if (!past) updateContext(undefined)
       $('syncText').textContent = '同步失败'
@@ -1081,6 +1252,7 @@ export function openSession({
       if (!stopped && n === serial) {
         updating = false
         controls()
+        if (past) historyTop = feed.scrollTop
       }
     }
   }
@@ -1265,7 +1437,7 @@ export function openSession({
       menuToken = result.menuToken
       if (choice === 'open') planned = undefined
       if (preferred && menuToken && !stopped) {
-        const live = await request('screen', { session, menuToken })
+        const live = await request('screen', { session, menuToken, controlsOnly: true })
         if (
           !stopped &&
           live.revision === result.revision &&
@@ -1318,14 +1490,23 @@ export function openSession({
   }
   async function act(op, priority = false) {
     if (!snap || stopped || submitting || syncLost || history) return
+    if (op === 'interrupt' && (interrupt.hidden || interrupt.disabled || composing)) return
     const skipping = op === 'skipSurvey'
     if (skipping && ($('skipSurvey').hidden || composing)) return
     const compacting = op === 'compact'
     if (compacting && ($('compactContext').disabled || composing)) return
+    const resetting = op === 'reset' || op === 'resetCommand'
+    if (resetting && (!snap.canReset || composing || loadingFiles || editing || saving || snap.pending))
+      return
+    if (
+      op === 'resetCommand' &&
+      (uploads.length || commandFor(normalizedCommand(draft.value), a.name)?.name !== '/clear')
+    )
+      return
     const replying = op === 'reply'
     const resume = replying && canResumeReply()
     const promoting = op === 'promote'
-    const sending = replying || compacting || promoting
+    const sending = replying || compacting || promoting || resetting
     if (promoting && (steer.hidden || steer.disabled || composing || !snap.queue?.proof)) return
     if (priority && !snap.canFollowup) return
     const mode = promoting
@@ -1338,6 +1519,7 @@ export function openSession({
     if (replying) {
       if (send.disabled || composing) return
       const text = normalizedCommand(draft.value)
+      if (!uploads.length && commandFor(text, a.name)?.name === '/clear') return tools.askReset(true)
       if (text === '/permissions' && codex && !uploads.length) return changePermission('open', false, true)
       if (text === '/effort' && agy && !uploads.length) return selectModel('openEffort', true)
       if (text === '/model' && native && !uploads.length) {
@@ -1368,6 +1550,10 @@ export function openSession({
       })
     try {
       let rev = snap.revision
+      if (op === 'interrupt') {
+        await request('action', { session, op, revision: rev })
+        return note('已请求停止生成')
+      }
       if (skipping || (replying && snap.canSkipSurvey)) {
         const skipped = await post('interact', rev, { choice: 'skip', confirmed: true })
         if (stopped) return
@@ -1385,28 +1571,35 @@ export function openSession({
           return
         }
       }
-      // Queue promotion and compaction must never submit the local draft.
+      // Native controls must never submit the local draft or attachments.
       const data = promoting
         ? await post('reply', rev)
-        : compacting
-          ? await post('reply', rev, { text: '/compact', images: [] })
-          : await post(
-              op,
-              rev,
-              replying
-                ? {
-                    resume: resume || undefined,
-                    text: normalizedCommand(draft.value),
-                    images: uploads.filter((f) => f.image).map((f) => f.url),
-                    files: uploads.filter((f) => !f.image).map((f) => ({ name: f.name, data: f.url })),
-                  }
-                : op === 'dismiss'
-                  ? { menuToken }
-                  : {},
-            )
+        : resetting
+          ? await post('reply', rev, { text: '/clear', confirmed: true })
+          : compacting
+            ? await post('reply', rev, { text: '/compact', images: [] })
+            : await post(
+                op,
+                rev,
+                replying
+                  ? {
+                      resume: resume || undefined,
+                      text: normalizedCommand(draft.value),
+                      images: uploads.filter((f) => f.image).map((f) => f.url),
+                      files: uploads.filter((f) => !f.image).map((f) => ({ name: f.name, data: f.url })),
+                    }
+                  : op === 'dismiss'
+                    ? { menuToken }
+                    : {},
+              )
       if (data.lease) leases.set(session, data.lease)
       else leases.delete(session)
-      if (replying) drafts.delete(session)
+      if (replying || op === 'resetCommand') drafts.delete(session)
+      if (resetting) {
+        conversation.clear()
+        painted = ''
+        chat.replaceChildren()
+      }
       if (stopped) return
       if (replying) {
         menuToken = data.menuToken
@@ -1434,6 +1627,17 @@ export function openSession({
         )
           terminal = true
       }
+      if (resetting) {
+        if (op === 'resetCommand') {
+          draft.value = ''
+          revision = undefined
+          resize()
+        }
+        planned = undefined
+        menuToken = undefined
+        terminal = false
+        note('已提交 /clear，正在刷新对话。')
+      }
       if (compacting) note('已提交压缩，用量会自动更新。')
       if (op === 'dismiss') {
         menuToken = data.menuToken
@@ -1442,9 +1646,11 @@ export function openSession({
     } catch (e) {
       if (!stopped)
         note(
-          sending && (!e.status || e.status >= 500)
-            ? '送达情况未确认，请先核对会话，避免重复发送。'
-            : e.message,
+          op === 'interrupt' && (!e.status || e.status >= 500)
+            ? '未能确认停止结果，请核对会话。'
+            : sending && (!e.status || e.status >= 500)
+              ? '送达情况未确认，请先核对会话，避免重复发送。'
+              : e.message,
           true,
         )
       if (!stopped && replying && e.status === 422 && draft.value.trim()) offerFile = true
@@ -1489,6 +1695,21 @@ export function openSession({
   draft.onkeydown = (e) => {
     softBreak = e.key === 'Enter' && e.shiftKey
     if (composing || e.isComposing || e.keyCode === 229) return
+    // Keep browser copy and IME operations local.
+    if (
+      e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      e.key.toLowerCase() === 'c' &&
+      !e.repeat &&
+      !interrupt.disabled &&
+      draft.selectionStart === draft.selectionEnd &&
+      !window.getSelection()?.toString()
+    ) {
+      e.preventDefault()
+      return void act('interrupt')
+    }
     if (!hints.hidden) {
       if (e.key === 'Escape') {
         e.preventDefault()
@@ -1595,10 +1816,24 @@ export function openSession({
   }
   root.addEventListener('dragover', drag)
   root.addEventListener('drop', drag)
-  $('showChat').onclick = () => show(false, true)
-  $('showRaw').onclick = () => show(true, true)
+  let chatPosition
+  $('showChat').onclick = () => {
+    if (!terminal) return
+    show(false, chatPosition == null)
+    if (chatPosition != null) feed.scrollTop = chatPosition
+    if (history) historyTop = feed.scrollTop
+    chatPosition = undefined
+    updateReadingPosition()
+  }
+  $('showRaw').onclick = () => {
+    if (terminal) return
+    chatPosition = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 1 ? undefined : feed.scrollTop
+    show(true, true)
+    if (history) historyTop = feed.scrollTop
+  }
   $('older').onclick = $('past').onclick = () => load(true, true)
-  $('backLive').onclick = $('latest').onclick = () => load(false, true)
+  const backToLive = () => load(false, true)
+  $('backLive').onclick = $('latest').onclick = backToLive
   $('reload').onclick = () => load(false, true, !history)
   $('skipSurvey').onclick = () => act('skipSurvey')
   $('giveBack').onclick = () => act('release')
@@ -1608,15 +1843,60 @@ export function openSession({
     revision = snap.revision
     controls()
   }
+  interrupt.onclick = (e) => {
+    if (e.detail <= 1) void act('interrupt')
+  }
   send.onclick = () => act('reply')
   steer.onclick = () => act('promote')
   $('jump').onclick = () => {
     feed.scrollTop = feed.scrollHeight
     updateReadingPosition()
   }
+  // The live jump button hides near the bottom. History exits only at the
+  // actual edge, after downward movement beyond our own restored position.
+  const atHistoryEnd = () =>
+    history && !updating && !stopped && feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 2
   feed.onscroll = () => {
-    if (!stopped) updateReadingPosition()
+    if (stopped) return
+    const down = feed.scrollTop > historyTop
+    historyTop = feed.scrollTop
+    if (down && atHistoryEnd()) return backToLive()
+    updateReadingPosition()
   }
+  // A short history (or a view already at the end) cannot scroll further.
+  // Count a deliberate downward wheel or upward swipe there, never a tap.
+  let swipe
+  feed.addEventListener(
+    'wheel',
+    (e) => {
+      if (!e.ctrlKey && e.deltaY > Math.abs(e.deltaX) && atHistoryEnd()) void backToLive()
+    },
+    { passive: true },
+  )
+  feed.addEventListener(
+    'touchstart',
+    (e) => {
+      swipe = e.touches.length === 1 && atHistoryEnd() ? e.touches[0] : undefined
+    },
+    { passive: true },
+  )
+  feed.addEventListener(
+    'touchend',
+    (e) => {
+      const start = swipe
+      swipe = undefined
+      const end = e.changedTouches[0]
+      if (
+        start &&
+        end &&
+        !e.touches.length &&
+        start.clientY - end.clientY > Math.max(18, Math.abs(start.clientX - end.clientX)) &&
+        atHistoryEnd()
+      )
+        void backToLive()
+    },
+    { passive: true },
+  )
   const resume = () => {
     if (!history && !document.hidden) void load(false, true, true)
   }
@@ -1628,7 +1908,7 @@ export function openSession({
     const follow = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 48
     root.style.height = viewport.height + 'px'
     root.style.top = viewport.offsetTop + 'px'
-    if (follow) feed.scrollTop = feed.scrollHeight
+    if (follow && !history) feed.scrollTop = feed.scrollHeight
   }
   viewport?.addEventListener('resize', fitKeyboard)
   viewport?.addEventListener('scroll', fitKeyboard)
@@ -1676,7 +1956,7 @@ export function openSession({
     controls()
   }
   function dispose(removed = false) {
-    if (!removed && snap?.modelMenu && !submitting) cancelOnClose(snap.revision)
+    if (!removed && snap?.modelMenu && !snap.fullAccessPending && !submitting) cancelOnClose(snap.revision)
     stopped = true
     renderContext(undefined, true)
     clearTimeout(feedbackTimer)
@@ -1695,6 +1975,7 @@ export function openSession({
       drafts.set(session, { text: draft.value, uploads, revision, planned })
     uploads = []
     snap = undefined
+    conversation.clear()
     painted = ''
     raw.textContent = chat.textContent = attachments.textContent = draft.value = ''
   }

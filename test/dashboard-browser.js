@@ -40,6 +40,7 @@ try {
     }
     const opened = []
     let mode = 'normal'
+    let pendingQuestion = false
     let workspace = false
     const launches = []
     const herdr = {
@@ -59,8 +60,20 @@ try {
         },
       },
       status: { connected: true, source: 'desktop', count: 6, remote: 3 },
-      present({ tasks, agents }) {
+      present({ tasks, agents, notices }) {
         const agent = agents.find((a) => a.id === session)
+        if (pendingQuestion) {
+          agent.pendingQuestion = true
+          notices.unshift({
+            id: 'ask',
+            kind: 'question',
+            session,
+            title: 'Codex 有问题待回答',
+            body: agent.project,
+            ts: 1,
+            seen: false,
+          })
+        }
         if (workspace && agent.status !== 'offline') {
           agent.project = '移动端布局&验收'
           agent.tab = '评审'
@@ -69,6 +82,27 @@ try {
         if (blocked) blocked.displayTitle = '客户端&验收 · Codex 等待确认'
       },
       sessions: {
+        transcript({ session, cursor }) {
+          return {
+            state: 'ready',
+            sourceId: session,
+            scope: session,
+            historyPage: cursor ? { prepend: true, reason: 'start' } : { next: { kind: 'messages' } },
+            messages: cursor
+              ? [{ role: 'assistant', text: '更早的历史' }]
+              : [
+                  { role: 'user', text: '检查移动端布局' },
+                  {
+                    role: 'assistant',
+                    text:
+                      (mode === 'long' ? '历史消息。\n\n'.repeat(90) : '') +
+                      '已完成第 ' +
+                      rows[1].completion_seq +
+                      ' 轮测试。\n\n- 支持横屏\n- 输入框保持可见',
+                  },
+                ],
+          }
+        },
         read({ session, history }) {
           opened.push(session)
           if (mode === 'error') throw Error('unavailable')
@@ -354,6 +388,21 @@ try {
       await refresh()
       await locate('working').waitFor()
       assert.equal(await locate('working').locator('.status').textContent(), '正在工作')
+      pendingQuestion = true
+      await refresh()
+      await locate('attention').locator('.status').filter({ hasText: '待回答' }).waitFor()
+      assert.equal(board.agent(session).status, 'working')
+      assert.equal(
+        await page.locator('#sidebar .agentlink[data-id="' + session + '"] .dot.attention').count(),
+        1,
+      )
+      await page.locator('#toast [data-do="agent"]').click()
+      assert.equal(await page.locator('#toast').isVisible(), false)
+      await click('返回列表')
+      await locate('attention').waitFor()
+      pendingQuestion = false
+      await refresh()
+      await locate('working').waitFor()
       update('done', 2)
       await refresh()
       await locate('unread').waitFor()

@@ -28,25 +28,68 @@ export function documentName(name) {
   return clean
 }
 
-// Fold the server's own terminal.put references only. Never hide ordinary
-// paths, incomplete lines or arbitrary prose that follows a document label.
+// Match complete terminal.put references only. Codex flattens line breaks
+// to spaces in pinned prompts, including between consecutive documents.
+const reference =
+  /附件「([^「」\n]{1,150})」：\/[^「」\n]*\/files\/[^/\s]+\/shepherd-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.[a-zA-Z0-9]{1,12}$/
+function documentAt(lines, i, first, terminal = false) {
+  if (!first.includes('附件「')) return
+  let joined = first
+  for (let j = i; j < lines.length && j < i + 12 && joined.length <= 6000; j++) {
+    const labels = []
+    let match
+    while (labels.length < 3 && (match = joined.match(reference))) {
+      labels.unshift('📎 ' + match[1])
+      joined = joined.slice(0, match.index)
+      if (!joined || /^(?:\[Image #\d+\] *)+$/.test(joined)) break
+      if (!joined.endsWith(' ')) return
+      joined = joined.trimEnd()
+    }
+    if (labels.length) {
+      const caption = joined && !/^(?:\[Image #\d+\] *)+$/.test(joined)
+      return { end: j + 1, text: joined + (caption ? '\n' : '') + labels.join('\n') }
+    }
+    if (!lines[j + 1]?.trim() || lines[j + 1].includes('附件「')) break
+    if (terminal && !lines[j + 1].startsWith('  ')) break
+    joined += lines[j + 1].trimStart()
+  }
+}
+
+// A document is appended after the caption. It gives us an end boundary
+// even in old history without a receipt or a visible assistant marker.
+export function attachmentRows(lines, start) {
+  let end
+  for (let i = start; i < lines.length; ) {
+    if (i !== start && !/^  \S/.test(lines[i])) break
+    const line = lines[i].slice(2)
+    if (/^(?:~~~|```)/.test(line)) break
+    const doc = documentAt(lines, i, line, true)
+    if (doc) {
+      end = doc.end
+      i = end
+    } else if (end) break
+    else i++
+  }
+  return end && end - start
+}
+
 export function displayAttachments(text) {
   if (!text.includes('附件「')) return text
   const lines = text.split('\n')
-  for (let i = 0; i < lines.length; i++) {
-    if (!lines[i].includes('附件「')) continue
-    let joined = lines[i]
-    for (let j = i; j < lines.length && j < i + 7 && joined.length <= 1200; j++) {
-      const match = joined.match(
-        /^((?:\[Image #\d+\] *)*)附件「([^」]{1,150})」：\/[^\n]*\/files\/[^/\s]+\/shepherd-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.[a-zA-Z0-9]{1,12}$/,
-      )
-      if (match) {
-        lines.splice(i, j - i + 1, match[1] + '📎 ' + match[2])
-        break
-      }
-      if (!lines[j + 1] || lines[j + 1].includes('附件「')) break
-      joined += lines[j + 1].trimStart()
+  // Only fold the trailing group. A quoted path in the middle of the
+  // message (for example a pasted code block) stays literal.
+  let start = lines.length
+  const labels = []
+  for (let i = 0; i < lines.length; ) {
+    const doc = documentAt(lines, i, lines[i])
+    if (doc) {
+      if (!labels.length) start = i
+      labels.push(doc.text)
+      i = doc.end
+    } else {
+      labels.length = 0
+      i++
     }
   }
-  return lines.join('\n')
+  return labels.length ? [...lines.slice(0, start), ...labels].join('\n') : text
 }

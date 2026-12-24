@@ -4,6 +4,7 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { Board } from '../src/board.js'
 import { handler } from '../src/http.js'
+import { coreRows } from '../src/herdr.js'
 import * as adapter from '../src/herdr-launch.js'
 
 function fixture() {
@@ -28,11 +29,16 @@ function fixture() {
     { address: 'private/t1', state: 'live', labels: { 'herdr.space': 'sp1', 'herdr.tab': 'tb1' } },
     { address: 't3', state: 'live', labels: { 'herdr.space': 'sp2', 'herdr.tab': 'tb2' } },
   ]
+  const panes = new Map([
+    ['private/t1', { space: 'private/sp1', tab: 'private/tb1', spaceName: '任务&分析' }],
+    ['t3', { space: 'sp2', tab: 'tb2', spaceName: '本机工作区' }],
+  ])
   const routes = new Map()
   const calls = []
   let connected = true
   const fx = {
     list,
+    panes,
     cores,
     calls,
     routes,
@@ -45,6 +51,8 @@ function fixture() {
     connected: () => connected,
     signal: new AbortController().signal,
     terminals: async () => cores,
+    panes: async () => panes,
+    agents: coreRows,
     desktop: async (args) => {
       if (args[0] === 'ls') return { spaces: list }
       calls.push(args)
@@ -201,4 +209,103 @@ test('launch endpoints require same-origin owner, opt-in and an active connectio
     method: 'POST',
   })
   assert.equal(r.status, 403)
+})
+
+test('a verified startup update on the exact new Codex tab resolves before the first CLI report', async () => {
+  const { launcher, routes, calls } = fixture()
+  const { spaces, ticket } = await launcher.spaces()
+  routes.set('updating', {
+    agent: 'Codex',
+    address: 'private/t5',
+    spaceId: 'private/sp1',
+    tabId: 'private/tb5',
+    update: true,
+  })
+  assert.deepEqual(await launcher.launch({ ticket, space: spaces[0].id, agent: 'Codex' }), {
+    session: 'updating',
+  })
+  assert.equal(calls.length, 1)
+})
+
+function unnamed(app = 'codex') {
+  const f = fixture()
+  f.list[1].name = 'task-scope.Tx5'
+  f.list[1].folder = '/private/previous'
+  f.panes.get('t3').spaceName = ''
+  Object.assign(f.cores[1], {
+    pid: 12,
+    reported: true,
+    status: { app, state: 'working' },
+    foreground: { name: app, pid: 21, cwd: '/private/client' },
+  })
+  return f
+}
+
+for (const [agent, app] of [
+  ['Codex', 'codex'],
+  ['Antigravity', 'agy'],
+  ['Claude Code', 'claude'],
+]) {
+  test(
+    agent + ' launches in the displayed project even when a sibling changes the generated space label',
+    async () => {
+      const { list, launcher, fx, routes, calls } = unnamed(app)
+      const { ticket, spaces } = await launcher.spaces()
+      assert.deepEqual(
+        spaces.map((s) => s.name),
+        ['任务&分析', 'client'],
+      )
+      assert.doesNotMatch(JSON.stringify(spaces), /private|task-scope|previous/)
+      list[1].name = 'other-name'
+      fx.result = { space: 'sp2', tab: 'tb9', terminal: 't9' }
+      routes.set('new', { address: 't9', tabId: 'tb9', spaceId: 'sp2', agent, report: agent })
+      assert.deepEqual(await launcher.launch({ ticket, space: spaces[1].id, agent }), { session: 'new' })
+      assert.deepEqual(JSON.parse(calls[0][2]), {
+        space: 'sp2',
+        folder: '/private/client',
+        argv: [app],
+        focus: false,
+      })
+    },
+  )
+}
+test('different directories in a space are distinct, duplicate tabs collapse and stale paths cannot launch', async () => {
+  const { list, cores, panes, launcher, calls } = unnamed()
+  list[1].tabs[0].active = false
+  for (const [terminal, cwd] of [
+    ['t4', '/private/workspace'],
+    ['t5', '/private/client'],
+  ]) {
+    const tab = 'tab' + terminal
+    list[1].tabs.push({ id: tab, active: terminal === 't4', terminals: [{ terminal }] })
+    panes.set(terminal, { space: 'sp2', tab, spaceName: '', tabName: terminal === 't4' ? '客户端 agy' : '' })
+    cores.push({
+      ...cores[1],
+      address: terminal,
+      labels: { 'herdr.space': 'sp2', 'herdr.tab': tab },
+      foreground: { name: 'agy', pid: 42, cwd },
+      status: { app: 'antigravity', state: 'idle' },
+    })
+  }
+  const { ticket, spaces } = await launcher.spaces()
+  assert.deepEqual(
+    spaces.map((s) => s.name),
+    ['任务&分析', 'client', '客户端 agy（workspace）'],
+  )
+  cores[2].foreground.cwd = '/another/workspace'
+  await assert.rejects(launcher.launch({ ticket, space: spaces[2].id, agent: 'Codex' }), { status: 409 })
+  assert.equal(calls.length, 0)
+})
+test('unverified foreground tools cannot supply a launch folder or label', async () => {
+  const { cores, launcher } = unnamed()
+  cores[1].foreground.name = 'git'
+  assert.equal((await launcher.spaces()).spaces[1].name, 'previous')
+})
+
+test('unnamed space without a configured folder follows the active terminal, not a generated label', async () => {
+  const { cores, list, launcher } = unnamed()
+  list[1].folder = ''
+  cores[1].cwd = '/private/fallback'
+  delete cores[1].foreground
+  assert.equal((await launcher.spaces()).spaces[1].name, 'fallback')
 })

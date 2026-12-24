@@ -1,4 +1,8 @@
-import { agySurvey } from '../public/chat-status.js'
+import { randomUUID } from 'node:crypto'
+import { agyPrompt, codexQuestion } from './herdr-prompt.js'
+import { claudeQuestion } from './claude-question.js'
+import { stableScreen } from './herdr-media.js'
+import { agyQuota, agySurvey } from '../public/chat-status.js'
 
 // Read only explicit context percentages in a live CLI footer. Account limits,
 // tool progress, token totals and ordinary chat text are never estimates.
@@ -15,7 +19,7 @@ const percent = (value, unit) => {
 }
 export function contextPercent(row, text) {
   if (typeof text !== 'string' || !text || text.length > 160000) return
-  const lines = text.trimEnd().split('\n').slice(-14)
+  const lines = text.trimEnd().split('\n').slice(-20)
   if (row.agent === 'Codex') {
     const i = lines.findLastIndex((line) => /^\s*›/.test(line))
     if (i < 0) return
@@ -34,7 +38,18 @@ export function contextPercent(row, text) {
   if (!Number.isSafeInteger(row.cols) || row.cols < 20 || row.cols > 10000) return
   const divider = '─'.repeat(row.cols)
   if (row.agent === 'Antigravity') {
-    if (!lines.at(-2)?.startsWith('\uee9c ') || (!lines.includes(divider) && !agySurvey(lines))) return
+    if (
+      !lines.at(-2)?.startsWith('\uee9c ') ||
+      (!lines.slice(-14).includes(divider) &&
+        !(
+          row.agent_status === 'blocked' &&
+          /[│|] Tool$/.test(lines.at(-2)) &&
+          lines.some((l) => /^\s*↑\/↓ Navigate ·/.test(l))
+        ) &&
+        !agySurvey(lines) &&
+        !agyQuota(lines, row.cols))
+    )
+      return
     const m = lines.at(-1).match(contextLine)
     if (m) return percent(m[1], m[2])
   }
@@ -64,6 +79,7 @@ const key = (row) =>
         row.agent,
         row.agent_session?.value,
         row.agent_status,
+        row.reportKind,
         row.completion_seq,
         row.state_change_seq,
         row.cols,
@@ -71,19 +87,56 @@ const key = (row) =>
       ])
     : null
 
+// Only Codex has a non-blocking question widget while working.
+// Do not infer questions from chat text or give the sampler write authority.
+function canAsk(row) {
+  return (
+    (row.agent === 'Codex' && row.agent_status === 'working') ||
+    (row.agent_status === 'blocked' && (row.agent === 'Antigravity' || row.reportKind === 'question'))
+  )
+}
+function hasQuestion(row, text) {
+  if (!canAsk(row) || typeof text !== 'string' || text.length > 160000) return false
+  const screen = stableScreen(text, row.agent)
+  if (row.agent === 'Codex') return !!codexQuestion(screen, row.agent_status)
+  if (row.agent === 'Antigravity') return !!agyPrompt(screen)?.question
+  return !!claudeQuestion(screen)
+}
+
 // One owner request for the visible overview. Coalesce browser tabs, throttle
 // idle panes and never retain terminal text or forward it to the overview.
-export function contextReader({ routes, screen, list, clock = Date.now }) {
+export function contextReader({ routes, screen, list, usage = true, clock = Date.now }) {
   const cache = new Map()
-  let pending
-  async function sample() {
+  let pending, watching
+  function save(id, item) {
+    const previous = cache.get(id)
+    // A partial repaint is not evidence of dismissal. Keep the prior
+    // notice for its original lifetime, without extending it on failures.
+    if (item.question === undefined && previous?.key === item.key && previous.notice)
+      item.notice = previous.notice
+    if (item.question)
+      item.notice = (previous?.key === item.key && previous.notice) || {
+        id: randomUUID(),
+        session: id,
+        ts: clock(),
+        kind: 'question',
+        seen: false,
+      }
+    if (item.question) item.verifiedAt = item.at
+    else if (item.notice) item.verifiedAt = previous.verifiedAt
+    cache.set(id, item)
+  }
+  async function sample(onlyQuestions) {
     const entries = [...routes()].filter(([, r]) => supported(r))
     const latest = new Map(entries.map(([id, row]) => [id, key(row)]))
     for (const [id, prior] of cache) if (latest.get(id) !== prior.key) cache.delete(id)
     const jobs = entries.filter(([id, row]) => {
+      if (onlyQuestions && !canAsk(row)) return false
       const prior = cache.get(id)
       return (
-        !prior || clock() - prior.at >= (row.agent_status === 'working' || prior.value == null ? 4500 : 19000)
+        !prior ||
+        clock() - prior.at >=
+          (canAsk(row) || row.agent_status === 'working' || prior.value == null ? 4500 : 19000)
       )
     })
     if (jobs.length) {
@@ -93,12 +146,15 @@ export function contextReader({ routes, screen, list, clock = Date.now }) {
         while (jobs.length) {
           const [id, row] = jobs.shift()
           if (key(routes().get(id)) !== latest.get(id)) continue
-          let value
+          let value, question
           try {
             const result = await screen(row)
-            if (result.complete === true) value = contextPercent(row, result.text)
+            if (result.complete === true) {
+              if (usage) value = contextPercent(row, result.text)
+              question = hasQuestion(row, result.text)
+            }
           } catch {}
-          batch.set(id, { key: latest.get(id), at: clock(), value })
+          batch.set(id, { key: latest.get(id), at: clock(), value, question })
         }
       }
       await Promise.all(Array.from({ length: Math.min(jobs.length, 4) }, worker))
@@ -107,7 +163,7 @@ export function contextReader({ routes, screen, list, clock = Date.now }) {
         // An open chat may already have supplied a newer screen during this batch.
         if (cache.get(id) !== before.get(id)) continue
         const row = routes().get(id)
-        if (key(row) === item.key && fresh.get(row.address) === item.key) cache.set(id, item)
+        if (key(row) === item.key && fresh.get(row.address) === item.key) save(id, item)
         else cache.delete(id)
       }
     }
@@ -116,14 +172,40 @@ export function contextReader({ routes, screen, list, clock = Date.now }) {
       if (item.value != null && key(routes().get(id)) === item.key) result[id] = item.value
     return result
   }
+  function read() {
+    if (watching) return watching.then(read, read)
+    return (pending ??= sample(false).finally(() => {
+      pending = undefined
+    }))
+  }
+  function watch() {
+    if (pending) return pending
+    return (watching ??= sample(true).finally(() => {
+      watching = undefined
+    }))
+  }
   return {
-    read: () =>
-      (pending ??= sample().finally(() => {
-        pending = undefined
-      })),
-    record(id, row, value) {
+    read,
+    watch,
+    record(id, row, value, question) {
       const k = key(row)
-      if (k && key(routes().get(id)) === k) cache.set(id, { key: k, at: clock(), value })
+      if (k && key(routes().get(id)) === k) save(id, { key: k, at: clock(), value, question })
+    },
+    // These notices exist only while a verified native question is pending.
+    // Switching between its summary and form must not ring twice.
+    present(snapshot) {
+      const notices = []
+      for (const a of snapshot.agents) {
+        const item = cache.get(a.id)
+        if (!item?.notice || item.key !== key(routes().get(a.id)) || clock() - item.verifiedAt > 15000)
+          continue
+        a.pendingQuestion = true
+        notices.push({ ...item.notice, title: a.name + ' 有问题待回答', body: a.project })
+      }
+      if (notices.length) snapshot.notices.unshift(...notices.sort((a, b) => b.ts - a.ts))
+    },
+    markRead() {
+      for (const { notice } of cache.values()) if (notice) notice.seen = true
     },
   }
 }

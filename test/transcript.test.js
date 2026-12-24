@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, rmSync, mkdirSync, appendFileSync } from 'n
 import { DatabaseSync } from 'node:sqlite'
 import * as herdr from '../src/herdr.js'
 import { pinnedTable } from './table-screens.js'
-import { transcript } from '../src/transcript.js'
+import { transcript, transcriptPage } from '../src/transcript.js'
 const id = '019b88dd-c322-72fe-99a7-012345678abc'
 const codex = {
   address: 't1',
@@ -79,6 +79,7 @@ test('local Codex restores the original table when only a pinned question and a 
   for (const offset of [0, 3, 8]) {
     const clipped = [prompt, ...lines.slice(offset)].join('\n')
     assert.deepEqual(await transcript(row, clipped, home), expected)
+    assert.deepEqual(await transcript(row, ' '.repeat(232) + '‹\n' + clipped, home), expected)
   }
   for (const mismatch of [
     pinnedTable.replace(question, '另一个会话，能不能开始试用？'),
@@ -122,7 +123,6 @@ test('chat projects visible user and assistant items only, scoped and anchored t
     ],
   )
   assert.doesNotMatch(JSON.stringify(chats), /PRIVATE/)
-  const { transcriptPage } = await import('../src/transcript.js')
   const saved = message('UserMessage', '现在结果怎么样？') + message('AgentMessage', chats[1].text)
   const earlier = Array.from({ length: 151 }, (_, i) =>
     message(i % 2 ? 'AgentMessage' : 'UserMessage', '以前的消息 ' + i),
@@ -264,4 +264,193 @@ test('a resumed Codex -C or --cd session is bound only to the confirmed working 
   }
   assert.equal(extract(['--model', '/work/shepherd', id]), undefined)
   assert.equal(extract(['--last', id]), undefined)
+})
+
+test('explicit resume checks two distinct replies while scrolled or working with collapsed tools', async (t) => {
+  const { home, file, message } = localHistory(t)
+  const row = herdr.coreRows([codex])[0]
+  const first =
+    'The first delivery was verified against the complete local history including the previous set of checks.'
+  const second =
+    'The second response is a separate one with sufficient visible content to identify the resumed conversation.'
+  const question = '继续上次的工作'
+  const log =
+    message('AgentMessage', first) + message('UserMessage', question) + message('AgentMessage', second)
+  writeFileSync(file, log)
+  const old =
+    '• ' +
+    first +
+    '\n› ' +
+    question +
+    '\n• ' +
+    second.slice(0, 85) +
+    '\n› /model  choose what model and reasoning effort to use\n\n› /model\n  gpt-5 high · ~/example\n  New activity · Earlier messages available. esc latest'
+  const read = (screen) => transcriptPage(row, screen, undefined, home, undefined, true)
+  assert.equal((await read(old))?.messages.at(-1).text, second)
+  for (const screen of [
+    old.replace(first, 'different'),
+    old.replace(question, '新的提问'),
+    old.replace('second', 'other'),
+    old.replace('› /model  choose', '› new prompt  choose'),
+  ])
+    assert.equal(await read(screen), undefined)
+  writeFileSync(file, message('AgentMessage', first) + log)
+  assert.equal(await read(old), undefined)
+  writeFileSync(
+    file,
+    message('UserMessage', question) + message('AgentMessage', first) + message('AgentMessage', second),
+  )
+  const active = { ...row, agent_status: 'working' }
+  const busy =
+    '• ' +
+    first +
+    '\n    ▸ Ran foo\n• ' +
+    second +
+    '\n    ▸ Running example\n\n• Working (3s • esc to interrupt)\n  └ Tip: hello\n› Ask Codex to do anything\n  gpt-5 high · ~/example'
+  assert.deepEqual((await transcript(active, busy, home))?.at(-1), {
+    role: 'activity',
+    text: 'Running example',
+  })
+  assert.equal(
+    await transcript(
+      active,
+      busy.replace('Running example', 'Running example\n• Unsaved continuation'),
+      home,
+    ),
+    undefined,
+  )
+  assert.equal(await transcript(active, busy.replace(first, 'different'), home), undefined)
+})
+
+test('working resume follows a short question only between two verified replies and within the same file turn', async (t) => {
+  const { home, file, message } = localHistory(t)
+  const row = { ...herdr.coreRows([codex])[0], agent_status: 'working' }
+  const first =
+    'Previous response containing enough distinct visible content to verify which session is active.'
+  const next = 'The next progress message just before a tool call.'
+  const log =
+    message('AgentMessage', first) + message('UserMessage', '继续吧') + message('AgentMessage', next)
+  writeFileSync(file, log)
+  const screen =
+    '• ' +
+    first +
+    '\n› 继续吧\n• ' +
+    next +
+    '\n    ▸ Running example\n\n• Working (3s • esc to interrupt)\n› Ask Codex to do anything\n  gpt-5 high · ~/example'
+  const read = (s, pin) => transcriptPage(row, s, undefined, home, pin?.binding, !!pin, pin?.source)
+  const page = await read(screen)
+  assert.equal(page?.messages.at(-1).role, 'activity')
+  assert.ok(page.source)
+  for (const invalid of [
+    screen.replace(first, 'unrelated'),
+    screen.replace('继续吧', '其他'),
+    screen.replace(next, next + ' more'),
+  ])
+    assert.equal(await read(invalid), undefined)
+  appendFileSync(file, message('AgentMessage', '新的进展'))
+  assert.equal((await read('历史画面', page))?.messages.at(-1).text, '新的进展')
+  appendFileSync(file, log)
+  assert.equal(await read('历史画面', page), undefined)
+  assert.equal(await read(screen), undefined)
+})
+
+test('active resume binds by exact indexed turn, file offset and live start without any terminal paint', async (t) => {
+  const { home, file, message } = localHistory(t)
+  const started = 1780000000123
+  const row = {
+    ...herdr.coreRows([codex])[0],
+    agent_status: 'working',
+    state_change_seq: started - 35,
+    reported: true,
+  }
+  const db = new DatabaseSync(join(home, 'thread_history_1.sqlite'))
+  t.after(() => db.close())
+  db.exec(
+    'create table thread_turns(thread_id text,turn_id text,rollout_byte_offset integer,started_at integer,status text,rollout_ordinal integer)',
+  )
+  const add = db.prepare('insert into thread_turns values(?,?,?,?,?,1)')
+  add.run(id, 'turn', 0, Math.floor(started / 1000), 'inProgress')
+  const log =
+    JSON.stringify({
+      timestamp: new Date(started).toISOString(),
+      type: 'event_msg',
+      payload: { type: 'task_started', turn_id: 'turn' },
+    }) +
+    '\n' +
+    message('UserMessage', '继续吧') +
+    message('AgentMessage', '第二段原始进度')
+  writeFileSync(file, log)
+  const read = (r) => transcriptPage(r, '', undefined, home, undefined, false, undefined, undefined, true)
+  assert.equal((await read(row))?.messages.at(-1).text, '第二段原始进度')
+  assert.equal(await read({ ...row, state_change_seq: started + 1000 }), undefined)
+  writeFileSync(file, log.replace('"turn"', '"other"'))
+  assert.equal(await read(row), undefined)
+  writeFileSync(file, log)
+  add.run('another', 'other', 0, Math.floor(started / 1000), 'inProgress')
+  assert.equal(await read(row), undefined)
+})
+
+test('verified Codex resume advances from a previous binding after completion with no visible text', async (t) => {
+  const { home, file, message } = localHistory(t)
+  const row = {
+    ...herdr.coreRows([codex])[0],
+    reported: true,
+    agent_status: 'idle',
+    state_change_seq: 1780000999123,
+  }
+  const db = new DatabaseSync(join(home, 'thread_history_1.sqlite'))
+  t.after(() => db.close())
+  db.exec(
+    'create table thread_turns(thread_id text,turn_id text,rollout_byte_offset integer,completed_at integer,status text,rollout_end_byte_offset integer)',
+  )
+  const previous =
+    message('UserMessage', '上一条问题，足够长用来核对') +
+    message(
+      'AgentMessage',
+      '上一轮的完整原始回复，已经核对完成。这是一段足够长的原始回答，包含多项说明和步骤。',
+    )
+  writeFileSync(file, previous)
+  const saved = await transcriptPage(
+    row,
+    '› 上一条问题，足够长用来核对\n• 上一轮的完整原始回复，已经核对完成。这是一段足够长的原始回答，包含多项说明和步骤。\n› Ask Codex to do anything',
+    undefined,
+    home,
+  )
+  assert.ok(saved?.locator)
+  const end = 1780000000123
+  const event = (type) =>
+    JSON.stringify({
+      type: 'event_msg',
+      timestamp: new Date(end).toISOString(),
+      payload: { type, turn_id: 'turn' },
+    }) + '\n'
+  const log =
+    previous +
+    event('task_started') +
+    message('UserMessage', '继续') +
+    message('AgentMessage', '新的完整回复') +
+    event('task_complete')
+  writeFileSync(file, log)
+  const add = db.prepare('insert into thread_turns values(?,?,?,?,?,?)')
+  add.run(
+    id,
+    'turn',
+    Buffer.byteLength(previous),
+    Math.floor(end / 1000),
+    'completed',
+    Buffer.byteLength(log),
+  )
+  const read = (at, pin = saved) =>
+    transcriptPage(row, '', undefined, home, undefined, false, undefined, { ...pin, advance: true }, true, at)
+  assert.equal((await read(end + 25))?.messages.at(-1).text, '新的完整回复')
+  assert.equal(await read(end + 700), undefined)
+  assert.equal(await read(end, { ...saved, locator: 'f'.repeat(64) }), undefined)
+  const damage = log.replace('"turn"', '"fake"')
+  writeFileSync(file, damage)
+  assert.equal(await read(end), undefined)
+  writeFileSync(file, log + event('task_started'))
+  assert.equal(await read(end), undefined)
+  writeFileSync(file, log)
+  add.run('another', 'other', 0, Math.floor(end / 1000), 'completed', 200)
+  assert.equal(await read(end), undefined)
 })

@@ -13,13 +13,15 @@ export function organizeSessions({ agents, tasks, herdrSessions }) {
   const byId = new Map()
   for (const a of agents) {
     const stage =
-      a.status === 'offline'
-        ? 'offline'
-        : a.status === 'working'
-          ? 'working'
-          : ['done', 'idle'].includes(a.status)
-            ? 'idle'
-            : 'attention'
+      a.status === 'offline' || a.status === 'quota'
+        ? a.status
+        : a.pendingQuestion
+          ? 'attention'
+          : a.status === 'working'
+            ? 'working'
+            : ['done', 'idle'].includes(a.status)
+              ? 'idle'
+              : 'attention'
     byId.set(a.id, { agent: a, stage, related: [] })
   }
   let unreadCount = 0

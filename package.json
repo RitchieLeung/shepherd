@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-shepherd",
-  "version": "0.7.12",
+  "version": "0.9.4",
   "description": "Shepherd 牧羊人 · 在桌面和手机上管理 Codex、Antigravity 和 Claude Code 会话与待办",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {

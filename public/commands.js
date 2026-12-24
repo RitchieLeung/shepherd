@@ -5,6 +5,7 @@ export const commands = [
   ['diff', '查看工作区改动'],
   ['plan', '进入计划模式', true],
   ['review', '审查代码改动', true],
+  ['clear', '在当前窗口开始新对话（/new）'],
   ['compact', '压缩当前对话上下文'],
   ['model', '查看模型与推理设置'],
   ['permissions', '调整当前会话权限'],
@@ -15,16 +16,19 @@ export const commands = [
 ].map(([name, hint, args]) => ({ name: '/' + name, hint, args: !!args }))
 export function commandFor(text, agent = 'Codex') {
   if (/[\r\n]/.test(text)) return
+  if (text === '/new') text = '/clear'
   return commandsFor(agent).find(
     (c) => c.name === text || (c.args && text.startsWith(c.name + ' ') && text.slice(c.name.length).trim()),
   )
 }
 const compact = commands.find((c) => c.name === '/compact')
+const clear = commands.find((c) => c.name === '/clear')
 const agyCommands = [
   ['/model', '选择模型'],
   ['/effort', '调整当前模型的思考强度'],
   ['/context', '查看上下文使用情况'],
   [compact.name, compact.hint],
+  [clear.name, clear.hint],
   ['/usage', '查看模型配额'],
   ['/help', '查看命令和快捷键'],
 ].map(([name, hint]) => ({ name, hint, args: false }))
@@ -49,6 +53,6 @@ export function commandsFor(agent) {
     : agent === 'Codex'
       ? commands
       : agent === 'Claude Code'
-        ? [compact]
+        ? [compact, clear]
         : []
 }

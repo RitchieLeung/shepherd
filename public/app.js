@@ -24,6 +24,7 @@ const stages = {
   attention: '等我介入',
   unread: '未读',
   working: '正在工作',
+  quota: '额度受限',
   idle: '空闲',
   offline: '已断开',
 }
@@ -50,12 +51,15 @@ const address = (a, compact = false) => {
 }
 const statusLabel = (a) => {
   if (!isHerdr(a)) return status[a.status]
+  if (a.pendingQuestion) return '待回答'
   if (a.status === 'working') return stages.working
   if (['idle', 'done'].includes(a.status))
     return dashboard.byId.get(a.id)?.review ? stages.unread : stages.idle
   return { blocked: '需要确认', error: '执行异常' }[a.status] || status[a.status]
 }
 const status = {
+  quota: '额度受限',
+  update: '有新版本',
   unknown: '状态未知',
   done: '本轮结束',
   error: '异常',
@@ -234,7 +238,11 @@ function renderSidebar() {
         const more = manageButton(a, true)
         const link = button(
           'agent',
-          a.name + ' · ' + a.project + (isHerdr(a) ? ' · ' + address(a) : ''),
+          a.name +
+            ' · ' +
+            a.project +
+            (isHerdr(a) ? ' · ' + address(a) : '') +
+            (a.pendingQuestion ? ' · 待回答' : ''),
           '',
           'agentlink',
           a.id,
@@ -416,8 +424,9 @@ function agentRow(a, overview = false) {
     'agentcard',
     a.id,
     `${logo(a)}<span class="rowbody"><b>${esc(a.project)}</b><small>${esc(meta)}</small></span>
-    ${overview === true ? contextCell(a) : ''}<span class="agent-info ${stage}"><span class="status">${esc(label)}</span>
-    ${review ? '<small>' + (age(review.updated) === '刚刚' ? '刚刚' : age(review.updated) + '前') + '</small>' : ''}</span>${icon('chevron-right', 16)}`,
+    ${overview === true ? contextCell(a) : ''}<span class="agent-info ${a.status === 'update' ? 'update' : stage}"><span class="status">${esc(label)}</span>
+    ${review ? '<small>' + (age(review.updated) === '刚刚' ? '刚刚' : age(review.updated) + '前') + '</small>' : ''}
+    ${stage === 'quota' && a.quotaReset > Date.now() ? '<small>约 ' + fmt(a.quotaReset) + ' 恢复</small>' : ''}</span>${icon('chevron-right', 16)}`,
   )
 }
 let installingCore = false
@@ -926,6 +935,7 @@ function mountSession(a, tools, content, footer) {
 function showSession(id, fromHistory = false) {
   const a = agent(id)
   if (dialog.open) dismiss()
+  if ($('#toast').dataset.question === id) $('#toast').hidden = true
   if (!a || activeSession?.id === id) return
   hideMenu()
   const listTop = activeSession?.listTop ?? $('#main').scrollTop
@@ -1246,7 +1256,7 @@ function openView(type, id) {
         state.notices
           .map(
             (n) =>
-              `<button class="notice ${n.seen ? '' : 'unread'}" data-do="${task(n.task) ? 'detail' : 'brief'}" data-id="${esc(n.task)}"><b>${esc(n.title)}</b><small>${fmt(n.ts, true)}</small><p>${esc(n.body)}</p></button>`,
+              `<button class="notice ${n.seen ? '' : 'unread'}" data-do="${n.session ? 'agent' : task(n.task) ? 'detail' : 'brief'}" data-id="${esc(n.session || n.task)}"><b>${esc(n.title)}</b><small>${fmt(n.ts, true)}</small><p>${esc(n.body)}</p></button>`,
           )
           .join('') || empty('暂无新通知', '紧急提醒与定时简报将出现在这里。'),
         textBtn('read', '全部标为已读', 'check-check'),
@@ -1279,6 +1289,7 @@ function toast(message, cb) {
   clearTimeout(timer)
   undo = cb
   const box = $('#toast')
+  delete box.dataset.question
   box.hidden = false
   box.innerHTML = `<span>${esc(message)}</span>${cb ? textBtn('undo', '撤销', 'undo-2', '') : ''}`
   timer = setTimeout(() => (box.hidden = true), 4800)
@@ -1342,10 +1353,30 @@ async function refresh(force = false) {
     archivePage = fresh.archivePage
     eventPage = fresh.eventPage
     refreshKey = key
+    const box = $('#toast')
+    if (box.dataset.question && !agent(box.dataset.question)?.pendingQuestion) box.hidden = true
+    const question = arrivals.find(
+      (n) => n.kind === 'question' && n.session && n.session !== activeSession?.id,
+    )
+    if (question && box.hidden && !dialog.open && state.settings.quietUntil <= Date.now()) {
+      toast(question.body + ' · ' + question.title)
+      box.dataset.question = question.session
+      box.insertAdjacentHTML('beforeend', textBtn('agent', '查看问题', '', '', question.session))
+    }
     if (arrivals.length && notifications() && state.settings.quietUntil < Date.now()) {
       for (const n of arrivals) {
         try {
-          new Notification(n.title, { body: n.body, tag: 'shepherd-' + n.id, icon: 'logo.svg' })
+          const notice = new Notification(n.title, {
+            body: n.body,
+            tag: 'shepherd-' + n.id,
+            icon: 'logo.svg',
+          })
+          if (n.session)
+            notice.onclick = () => {
+              window.focus()
+              if (agent(n.session)?.pendingQuestion) showSession(n.session)
+              notice.close()
+            }
         } catch {}
       }
     }

@@ -5,7 +5,7 @@
 ## 安装插件
 
 1. 从 [GitHub Releases](https://github.com/RitchieLeung/shepherd/releases/latest) 下载 `dsh-plugin-shepherd-<版本>.tgz`，或在源码目录执行 `npm pack`。
-2. 把插件装到 DSH Web profile 能解析依赖的目录。使用 npm 的测试环境可以执行 `npm install /absolute/path/dsh-plugin-shepherd-0.7.12.tgz`，将路径和版本换成实际下载的文件。
+2. 把插件装到 DSH Web profile 能解析依赖的目录。使用 npm 的测试环境可以执行 `npm install /absolute/path/dsh-plugin-shepherd-0.9.4.tgz`，将路径和版本换成实际下载的文件。
 3. 在 Web profile 的 Cordis 补丁里注册一次 `dsh-plugin-shepherd`。如已加载包内的 `cordis.patch.yml`，请修改已有条目，避免重复注册。
 
 开发和隔离测试使用 `@deepseek-ai/dsh@0.2.2-rc.1`。插件与独立服务分开运行，不需要另外启动 `npm start`。
@@ -30,6 +30,8 @@
 插件使用宿主的 WebServer 和 Connection 检查 Host、Origin、登录身份与 owner 权限，不单独监听公网端口。经反向代理访问时，需转发整个 `/shepherd/` 路径并保留登录 Cookie 和正确的 Host。请勿转发独立服务的 4317 端口。
 
 ### 按需开放能力
+
+开启会话访问时，已登录的页面刷新状态会检查运行中的 Codex 和可能在等待提问的会话。只读取终端当前画面，不读取滚动历史。问题提醒只在内存中保留会话标识和提醒状态，不保存问题正文。此检查独立于列表用量开关。
 
 下列开关默认关闭。在同一 `config` 下按需添加，修改后重载插件。旧版 Herdr TUI 只支持状态同步。
 

@@ -33,3 +33,30 @@ const blocking = [
   '  tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt',
 ].join('\n')
 export { pending, liveQuestion, blocking }
+
+export const accessDialog = [
+  '  Enable full access?',
+  '  When Codex runs with full access, it can edit any file on your',
+  '  computer and run commands with network, without your approval.',
+  '  Exercise caution when enabling full access. This significantly',
+  '  increases the risk of data loss, leaks, or unexpected behavior.',
+  '',
+  '',
+  '› 1. Yes, continue anyway  Apply full access for this session',
+  '  2. Cancel                Go back without enabling full access',
+  '',
+  '  enter select · esc back',
+].join('\n')
+
+export function centeredAccess(cols = 120, editor = true) {
+  const offset = Math.floor((cols - 72) / 2)
+  const lines = accessDialog.split('\n').map((l) => (l ? ' '.repeat(offset) + l : ''))
+  if (editor)
+    lines.push(
+      ...Array(11).fill(''),
+      '› Ask Codex to do anything',
+      '',
+      '  GPT-6 medium · ~/workspace · Context 0% used',
+    )
+  return lines.join('\n')
+}

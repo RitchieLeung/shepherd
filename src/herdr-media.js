@@ -2,7 +2,7 @@ import { createConnection } from 'node:net'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { width } from '../public/chat-tables.js'
-import { agySurvey } from '../public/chat-status.js'
+import { agyQuota, agySurvey } from '../public/chat-status.js'
 import { documentName } from '../public/attachments.js'
 import { check, InputError } from './board.js'
 
@@ -74,12 +74,26 @@ export async function putAttachments(rpc, terminal, files, text) {
 // Use a short-lived viewer at the existing geometry. Never expose this
 // stream, file paths, or an arbitrary key interface to a web client.
 export async function withViewer(path, signal, row, verify, callback) {
+  return attached(path, signal, row, verify, callback)
+}
+
+// The observer never takes input focus or changes the dimensions. Wait for
+// the end of Core's initial paint, which can span many transport frames.
+export function observeHistory(path, signal, row, verify, history) {
+  return attached(path, signal, row, verify, undefined, history)
+}
+
+async function attached(path, signal, row, verify, callback, history) {
+  const observer = !callback
+  const chunks = []
+  let bytes = 0
   const conn = createConnection({ path, signal })
   const timer = setTimeout(() => conn.destroy(Error('timeout')), 12000)
   const connected = Promise.withResolvers()
   let buffer = Buffer.alloc(0),
     hello = false,
     channel
+  let target
   const send = (stream, data, kind = 0) => {
     check(!signal.aborted && !conn.destroyed, '连接已失效', 409)
     const payload = Buffer.from(data)
@@ -108,9 +122,9 @@ export async function withViewer(path, signal, row, verify, callback) {
           0,
           request(2, 'terminal.attach', {
             terminal: row.address,
-            cols: row.cols,
-            rows: row.rows,
-            resumed: true,
+            cols: row.cols || 80,
+            rows: row.rows || 24,
+            ...(observer ? { observe: true, history } : { resumed: true }),
           }),
         )
       }
@@ -123,10 +137,21 @@ export async function withViewer(path, signal, row, verify, callback) {
           const reply = JSON.parse(buffer.subarray(9, 9 + length))
           if (reply.id !== 2 || !reply.result?.channel) throw Error('attach')
           channel = reply.result.channel
-          connected.resolve(reply.result.terminal)
+          target = reply.result.terminal
+          if (!observer) connected.resolve(target)
         } else if (ch === channel) {
           if (kind === 2) throw Error('stream closed')
           if (kind === 0) {
+            if (observer) {
+              bytes += length
+              if (bytes > 8 * 1024 * 1024) throw Error('history limit')
+              chunks.push(buffer.subarray(9, 9 + length))
+              const tail = Buffer.concat(chunks.slice(-2))
+              if (tail.includes('\x1b[?9001l') || tail.includes('\x1b[?9001h')) {
+                connected.resolve(target)
+                return
+              }
+            }
             const n = Buffer.alloc(4)
             n.writeUInt32LE(length)
             send(ch, n, 1)
@@ -140,6 +165,7 @@ export async function withViewer(path, signal, row, verify, callback) {
   })
   try {
     verify(await connected.promise)
+    if (observer) return Buffer.concat(chunks).toString('utf8')
     return await callback((value) => send(channel, value))
   } finally {
     clearTimeout(timer)
@@ -208,6 +234,7 @@ function composer(text, working = false) {
     rest.length > 1 &&
     ((working && rest.at(-1).trim() === 'tab to queue message') ||
       activityHint(rest.at(-1)) ||
+      /^\s*(?:New activity · )?esc latest(?: +⚠ \d+ warnings? · f2 to view)?\s*$/.test(rest.at(-1)) ||
       /\? (?:for )?shortcuts|← for agents|^\s*⚠\s*\d+ warnings? · f2 to view$/.test(rest.at(-1)))
   )
     rest.pop()
@@ -222,7 +249,18 @@ function composer(text, working = false) {
     footer: working ? label.replace(/\bContext \d+% (used|left)\b/gi, 'Context % $1') : label,
   }
 }
+// A floating Codex dialog can leave the real editor visible beneath it.
+// A partial warning is enough to withhold input, never enough to grant access.
+export function accessWarning(text) {
+  return (
+    (text.includes('Enable full access?') &&
+      /Enable full access\?[^\n]*\n[^\n]*When Codex runs with full access/.test(text)) ||
+    /1\. Yes, continue anyway +Apply full access for this session/.test(text) ||
+    /2\. Cancel +Go back without enabling full access/.test(text)
+  )
+}
 export function emptyComposer(text) {
+  if (accessWarning(text)) return false
   const input = composer(text)
   return (
     !!input &&
@@ -253,6 +291,16 @@ export function matchesComposer(original, text, expected, working = false) {
   const before = composer(original, working),
     after = composer(text, working)
   if (!before || !after) return false
+  if (expected === '/clear') {
+    const lines = text.trimEnd().split('\n')
+    const editor = lines.findLastIndex((l) => l === '› /clear')
+    if (
+      editor < 2 ||
+      lines[editor - 1].trim() ||
+      !/^› \/clear +clear the terminal and start a new chat$/.test(lines[editor - 2])
+    )
+      return false
+  }
   if (expected.startsWith('/')) return before.footer === after.footer && after.body === expected
   return stableUsage(before.footer) === stableUsage(after.footer) && sameLines(after.body, expected, true)
 }
@@ -314,13 +362,16 @@ export function matchesClaudeComposer(original, text, expected, cols, working = 
     after = claudeComposer(text, cols, true, working)
   // Claude may offer /autocompact next to /compact. Only accept the selected
   // built-in above the verified editor, never the neighboring setting.
-  if (expected === '/compact' && after) {
+  if ((expected === '/compact' || expected === '/clear') && after) {
     const lines = text.trimEnd().split('\n')
     const end = lines.lastIndexOf('─'.repeat(cols))
     const start = lines.lastIndexOf('─'.repeat(cols), end - 1)
     const selected = lines.slice(Math.max(0, start - 5), start).filter((line) => /^\s+❯ /.test(line))
-    if (selected.length !== 1 || !/^\s+❯ \/compact\s+Free up context by summarizing\b/.test(selected[0]))
-      return false
+    const hint =
+      expected === '/clear'
+        ? /^\s+❯ \/clear\s+Start a new session with empty context\b/
+        : /^\s+❯ \/compact\s+Free up context by summarizing\b/
+    if (selected.length !== 1 || !hint.test(selected[0])) return false
   }
   return (
     before?.body === '' &&
@@ -385,10 +436,17 @@ export function emptyAgyComposer(text, cols) {
   const input = agyComposer(text, cols)
   return !!input && !input.count && agyPlaceholder(input.body)
 }
+function agyToolFooter(text, row) {
+  const footer = text.trimEnd().split('\n').at(-2)
+  if (row.agent_status === 'blocked' && /^\uee9c .+[│|] Tool$/.test(footer)) return { footer }
+}
 export function modelLabel(text, row) {
   const agy = row.agent === 'Antigravity'
   const input = agy
-    ? agyComposer(text, row.cols) || agySurvey(text.trimEnd().split('\n'))
+    ? agyComposer(text, row.cols) ||
+      agySurvey(text.trimEnd().split('\n')) ||
+      agyQuota(text.trimEnd().split('\n'), row.cols) ||
+      agyToolFooter(text, row)
     : row.agent === 'Codex' && composer(text)
   if (!input) return
   const label = input.footer
@@ -452,6 +510,7 @@ const agyHints = new Map([
   ['/effort', /^Set the reasoning effort$/],
   ['/usage', /^View model quota usage$/],
   ['/context', /^Visualize current context usage$/],
+  ['/clear', /^Clear conversation and start a new one$/],
   ['/compact', /^Compact the conversation now \(summarize history to free up the context window\)\.$/],
   ['/help', /^Show available commands and keybindings$/],
 ])

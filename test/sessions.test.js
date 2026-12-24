@@ -9,9 +9,9 @@ import { Board } from '../src/board.js'
 import { connectHerdr } from '../src/herdr.js'
 import { handler } from '../src/http.js'
 import { ask, multiple, review } from './claude-question.js'
-import { toolPrompt, survey } from './agy-prompt.js'
+import { agyForm, foldedCommand, toolPrompt, survey, quotaMessage, quotaScreen } from './agy-prompt.js'
 import { screenMessages } from '../public/chat.js'
-import { pending as waiting, liveQuestion, blocking } from './codex-question.js'
+import { centeredAccess, pending as waiting, liveQuestion, blocking } from './codex-question.js'
 
 const rule = '─'.repeat(100)
 const agyScreen = (body = '>', footer = 'Context ██░░░░░░░░ 20% │ Usage █████████░ 90% (↻ 2h 20m)') =>
@@ -46,17 +46,25 @@ async function setup(t, enabled = true, context = false, claude = false) {
     remote,
     localBody: agyScreen(),
     reads: [],
+    observers: [],
     sends: [],
     body: '这是 <b>正文</b>\n请继续吗？\n› Ask Codex to do anything\n  gpt-5 default · ~/project',
   }
   const service = socketServer((c) => {
     c.on('error', () => {})
-    c.once('data', async (buf) => {
+    let input = ''
+    c.on('data', function receive(buf) {
+      input += buf
+      if (!input.includes('\n')) return
+      c.off('data', receive)
+      void handle(input)
+    })
+    async function handle(buf) {
       const { id, method, params } = JSON.parse(buf)
       const ok = (result) => c.end(JSON.stringify({ id, jsonrpc: '2.0', result }) + '\n')
       const terminals = [local, remote]
       const term = terminals.find((x) => x.address === params.terminal)
-      if (method === 'hello' && params.framed && fx.viewer) {
+      if (method === 'hello' && params.framed) {
         c.write(JSON.stringify({ id, result: {} }) + '\n')
         let buffer = Buffer.alloc(0)
         c.on('data', (chunk) => {
@@ -67,12 +75,40 @@ async function setup(t, enabled = true, context = false, claude = false) {
             const value = buffer.subarray(9, end).toString()
             if (!buffer.readUInt32LE()) {
               const attach = JSON.parse(value)
+              if (!attach.params.observe && !fx.viewer) return c.destroy()
               const terminal = terminals.find((x) => x.address === attach.params.terminal)
               const data = Buffer.from(JSON.stringify({ id: attach.id, result: { channel: 1, terminal } }))
               const head = Buffer.alloc(9)
               head.writeUInt32LE(data.length, 5)
               c.write(Buffer.concat([head, data]))
-            } else if (!buffer[4]) fx.viewer(value)
+              if (attach.params.observe) {
+                const { history } = attach.params
+                fx.observers.push(attach.params)
+                const paint = async () => {
+                  if (fx.holdHistory) await fx.holdHistory
+                  const lines =
+                    fx.history?.(history)?.text ??
+                    '更早的正文\n' + (terminal === remote ? fx.body : fx.localBody)
+                  const bytes = Buffer.from(
+                    '\x18\x1b[!p\x1b[?1049l\x1b[H\x1b[2J' +
+                      lines.replaceAll('\n', '\r\n') +
+                      (fx.alt ? '\x1b[?1049h\x1b[Hprivate previous shell' : '') +
+                      '\x1b[1;2H\x1b[0m\x1b[?9001l',
+                  )
+                  for (let i = 0; i < bytes.length; i += 16384) {
+                    const frame = bytes.subarray(i, i + 16384)
+                    const h = Buffer.alloc(9)
+                    h.writeUInt32LE(1)
+                    h.writeUInt32LE(frame.length, 5)
+                    c.write(Buffer.concat([h, frame]))
+                  }
+                }
+                void paint()
+              }
+            } else if (!buffer[4]) {
+              assert.ok(fx.viewer, 'unexpected input frame')
+              fx.viewer(value)
+            }
             buffer = buffer.subarray(end)
           }
         })
@@ -86,10 +122,12 @@ async function setup(t, enabled = true, context = false, claude = false) {
         fx.stream = c
         return c.write(JSON.stringify({ id, result: { terminals } }) + '\n')
       }
+      if (method === 'machine.exec' && fx.worker) return ok(fx.worker(params))
       if (!term) return c.destroy()
       if (method === 'terminal.get') return ok(term)
       if (method === 'terminal.read') {
         fx.reads.push(params)
+        if (fx.noScreen) return c.destroy()
         fx.onRead?.()
         if (params.lines && fx.holdHistory) await fx.holdHistory
         if (params.lines && fx.history) return ok(fx.history(params.lines))
@@ -99,6 +137,7 @@ async function setup(t, enabled = true, context = false, claude = false) {
           complete: true,
         })
       }
+      if (method === 'terminal.put' && fx.put) return ok(fx.put(params))
       if (method === 'terminal.send') {
         fx.sends.push(params)
         if (fx.disconnect) return c.destroy()
@@ -111,7 +150,7 @@ async function setup(t, enabled = true, context = false, claude = false) {
         })
       }
       c.destroy()
-    })
+    }
   }).listen(core)
   await once(service, 'listening')
   const board = new Board()
@@ -262,7 +301,8 @@ test('live screen is owner-only, explicit, bounded and absent from the board and
   const past = await screen({ history: true })
   assert.match(past.text, /更早的正文/)
   assert.equal(past.revision, undefined)
-  assert.ok(fx.reads[1].lines > 0 && fx.reads[1].lines <= 1000)
+  assert.ok(fx.observers[0]?.history > 0 && fx.observers[0].history <= 1000)
+  assert.ok(fx.reads.every((p) => p.lines === 0))
   assert.doesNotMatch(JSON.stringify([await state(), board.state()]), /private-host|正文|继续吗/)
 })
 test('history pages reach past 500 lines and 160k characters, without repeated lines or a writable revision', async (t) => {
@@ -289,7 +329,7 @@ test('history pages reach past 500 lines and 160k characters, without repeated l
   assert.ok(!cursor)
   assert.equal(text.length, lines.join('\n').length + 1 + fx.localBody.length)
   assert.ok(text === lines.join('\n') + '\n' + fx.localBody)
-  assert.ok(fx.reads.some((r) => r.lines > 500))
+  assert.ok(fx.observers.some((r) => r.history > 500))
   assert.doesNotMatch(JSON.stringify(await state()), /旧消息/)
   assert.deepEqual(fx.sends, [])
 })
@@ -306,34 +346,25 @@ test('history cursors are bound to the terminal, turn and previous content', asy
     { cursor: 'fake' },
   ])
     assert.equal((await screen({ history: true, ...data })).code, 409)
-  assert.equal(fx.reads.length, 1)
+  assert.equal(fx.observers.length, 1)
   suffix = 'changed'
   assert.equal((await screen({ history: true, cursor })).code, 409)
   suffix = 'screen'
   fx.remote.turn++
   assert.equal((await screen({ history: true, cursor })).code, 409)
-  assert.equal(fx.reads.length, 2)
+  assert.equal(fx.observers.length, 2)
 })
-test('full-screen history replaces each stitched window and reports unavailable or bounded history', async (t) => {
+test('alternate screen history never scrolls the CLI or leaks its underlying shell', async (t) => {
   const { fx, screen } = await setup(t)
+  fx.alt = true
   fx.remote.rows = 40
-  fx.history = (n) => ({ how: 'stitched', complete: true, text: 'line\n'.repeat(n + 39) + 'screen' })
-  let cursor
-  for (let i = 0; i < 6; i++) {
-    const p = await screen({ history: true, cursor })
-    assert.equal(p.historyPage.prepend, false)
-    cursor = p.historyPage.next
-    if (!cursor) {
-      assert.equal(p.historyPage.reason, 'limit')
-      break
-    }
-  }
-  assert.ok(!cursor)
-  assert.equal(fx.reads.at(-1).lines, 1000)
-  fx.history = () => ({ how: 'screen', why: 'working', complete: false, text: fx.body })
-  assert.equal((await screen({ history: true })).historyPage.reason, 'working')
-  fx.history = () => ({ how: 'stitched', complete: true, text: fx.body })
-  assert.equal((await screen({ history: true })).historyPage.reason, 'start')
+  fx.remote.cols = 100
+  const page = await screen({ history: true })
+  assert.equal(page.text, fx.body)
+  assert.equal(page.historyPage.reason, 'unavailable')
+  assert.ok(fx.reads.every((p) => p.lines === 0))
+  assert.equal(fx.observers.length, 1)
+  assert.equal(fx.sends.length, 0)
 })
 test('without an explicit opt-in owner cannot open screens or take Herdr sessions', async (t) => {
   const { fx, screen, action } = await setup(t, false)
@@ -492,25 +523,23 @@ test('a missing process report cannot unpin an already identified occupant', asy
   assert.equal(old.code, 409)
   assert.equal(old.text, undefined)
 })
-test('a history read cannot overlap a send or another scroll on the same terminal', async (t) => {
+test('an observer cannot block a live read or submission on the same terminal', async (t) => {
   const { fx, take, screen, action } = await setup(t)
   const msg = await take()
   const deferred = Promise.withResolvers()
   fx.holdHistory = deferred.promise
   const first = screen({ history: true })
-  for (let i = 0; !fx.reads.some((r) => r.lines) && i < 40; i++) await delay(10)
-  assert.ok(fx.reads.some((r) => r.lines))
   try {
-    assert.equal((await action('reply', msg)).code, 409)
-    assert.equal((await screen({ history: true })).code, 409)
-    assert.equal(fx.sends.length, 0)
+    for (let i = 0; !fx.observers.length && i < 40; i++) await delay(10)
+    assert.equal(fx.observers.length, 1)
+    assert.equal((await screen()).code, 200)
+    assert.equal((await action('reply', msg)).code, 200)
+    assert.equal(fx.sends.length, 1)
   } finally {
     deferred.resolve()
-    assert.equal((await first).code, 200)
+    await first
   }
-  assert.equal((await action('reply', msg)).code, 200)
 })
-
 test('Codex commands are scoped to the right session, literal and single-line', async (t) => {
   const { action, take, fx, localID } = await setup(t)
   const msg = await take()
@@ -891,7 +920,7 @@ test('compact is a fixed command for all three supported agents, never a prompt 
   const { commandFor } = await import('../public/commands.js')
   for (const agent of ['Claude Code', 'Antigravity', 'Codex']) {
     assert.equal(commandFor('/compact', agent)?.name, '/compact')
-    for (const text of ['/compact then run', '/compact\n/exit', '/autocompact', '/clear'])
+    for (const text of ['/compact then run', '/compact\n/exit', '/autocompact', '/clear now', '/new a'])
       assert.equal(commandFor(text, agent), undefined)
   }
   assert.equal(commandFor('/compact', 'Other'), undefined)
@@ -1351,4 +1380,1121 @@ test('delayed remote echo is read again without repeating the paste or submit ke
   }
   assert.equal((await action('reply', msg)).code, 200)
   assert.deepEqual(sent, ['\x1b[200~' + msg.text + '\x1b[201~', '\r'])
+})
+
+test('agy quota card offers only dismiss or a verified model picker, never a purchase', async (t) => {
+  const { fx, localID: session, screen, action } = await setup(t)
+  Object.assign(fx.local.status, { state: 'error', msg: quotaMessage })
+  fx.localBody = quotaScreen()
+  const snap = await screen({ session })
+  assert.equal(snap.status, 'quota')
+  assert.equal(snap.interaction.kind, 'quota')
+  assert.equal(snap.interaction.reset, '19:58')
+  assert.equal(snap.contextUsed, 13)
+  assert.equal(snap.draft, false)
+  assert.equal(snap.ready, false)
+  assert.deepEqual(screenMessages(fx.localBody, 'Antigravity'), [{ role: 'user', text: '检查工程' }])
+  const keys = []
+  const choose = (choice, revision = snap.revision) =>
+    action('interact', { session, revision, choice, confirmed: true })
+  fx.viewer = (key) => {
+    keys.push(key)
+    if (key === '\x1b[B\x1b[B') fx.localBody = quotaScreen(2)
+    if (key === '\r')
+      fx.localBody = agyScreen().replace(
+        '\uee9c',
+        [
+          'Switch Model',
+          '  Search:',
+          '  ──────────',
+          '> Neon High (current)',
+          '  Other',
+          'Keyboard: ↑/↓ Navigate  enter Select  esc Go Back',
+          '',
+          '\uee9c',
+        ].join('\n'),
+      )
+  }
+  for (const choice of [0, 1, 'select', 'upgrade']) assert.equal((await choose(choice)).code, 409)
+  fx.localBody = quotaScreen(1)
+  assert.equal((await choose('switch')).code, 409)
+  assert.deepEqual(keys, [])
+  fx.localBody = quotaScreen()
+  const result = await choose('switch')
+  assert.equal(result.code, 200)
+  assert.deepEqual(keys, ['\x1b[B\x1b[B', '\r'])
+  assert.ok(result.menuToken)
+  assert.equal((await screen({ session, menuToken: result.menuToken })).modelMenu.kind, 'model')
+  assert.equal((await choose('switch')).code, 409)
+})
+
+test('agy quota never confirms a changed selection and later only sends Escape', async (t) => {
+  const { fx, localID: session, screen, action } = await setup(t)
+  Object.assign(fx.local.status, { state: 'error', msg: quotaMessage })
+  fx.localBody = quotaScreen()
+  const keys = []
+  fx.viewer = (key) => {
+    keys.push(key)
+    fx.localBody = key === '\x1b' ? agyScreen() : quotaScreen(1).replace('Switch model', 'Buy credits')
+  }
+  const choose = async (choice) =>
+    action('interact', { session, confirmed: true, choice, revision: (await screen({ session })).revision })
+  assert.equal((await choose('switch')).code, 409)
+  assert.deepEqual(keys, ['\x1b[B\x1b[B'])
+  assert.equal((await screen({ session })).interaction, undefined)
+  fx.localBody = quotaScreen(3)
+  assert.equal((await choose('later')).code, 200)
+  assert.deepEqual(keys, ['\x1b[B\x1b[B', '\x1b'])
+  assert.ok((await screen({ session })).canModel)
+  fx.localBody = quotaScreen().replace('\n>\n', '\n> note\n')
+  assert.equal((await screen({ session })).interaction, undefined)
+})
+
+for (const [agent, mark] of [
+  ['Codex', '›'],
+  ['Antigravity', '>'],
+  ['Claude Code', '❯'],
+]) {
+  test(
+    agent + ' matches the uploaded message rather than the pre-upload caption at a nonzero row',
+    async (t) => {
+      const { fx, id, localID, screen, action, take, board } = await setup(
+        t,
+        true,
+        false,
+        agent === 'Claude Code',
+      )
+      const remote = agent === 'Codex'
+      const term = remote ? fx.remote : fx.local
+      const session = remote ? id : localID
+      Object.assign(term, { cols: 100, rows: 40 })
+      const paint = (body = '') => {
+        if (remote)
+          fx.body = ['› ' + (body || 'Ask Codex to do anything'), '', '  GPT-5 high · Context 12% used'].join(
+            '\n',
+          )
+        else
+          fx.localBody =
+            agent === 'Antigravity'
+              ? agyScreen('> ' + body)
+              : [rule, '❯ ' + body, rule, '  ? for shortcuts'].join('\n')
+      }
+      paint()
+      const msg = await take(session)
+      let pasted = ''
+      fx.put = ({ name, data }) => ({
+        bytes: Buffer.from(data, 'base64').length,
+        path: '/tmp/files/t1/' + name,
+      })
+      fx.viewer = (value) => {
+        if (value === '\r') {
+          term.status.state = 'working'
+          paint()
+          const field = remote ? 'body' : 'localBody'
+          fx[field] = [
+            '  上一条回复',
+            mark + ' ' + pasted.replaceAll('\n', '\n  '),
+            '  开头已经滚走了。',
+            fx[field],
+          ].join('\n')
+        } else {
+          pasted += value.slice(6, -6)
+          paint(pasted.replaceAll('\n', '\n  '))
+        }
+      }
+      const sent = await action('reply', { ...msg, files: [{ name: '消息.txt', data: 'YWJj' }] })
+      assert.equal(sent.started, true, sent.error)
+      const snap = await screen({ session })
+      assert.equal(snap.echoedRows, 2)
+      assert.equal(snap.echoedStart, 1)
+      assert.doesNotMatch(JSON.stringify(board.state()), /消息\.txt|\/tmp\/files/)
+      const field = remote ? 'body' : 'localBody'
+      fx[field] = fx[field].replace('shepherd-', 'changed-')
+      assert.equal((await screen({ session })).echoedRows, undefined)
+    },
+  )
+}
+
+for (const agent of ['Codex', 'Antigravity', 'Claude Code']) {
+  test(
+    agent + ' resets only the reviewed idle window after confirmation, with one verified /clear',
+    async (t) => {
+      const { commandFor } = await import('../public/commands.js')
+      for (const alias of ['/clear', '/new']) assert.equal(commandFor(alias, agent)?.name, '/clear')
+      for (const other of ['/new now', '/clear\n/quit', '/clear now'])
+        assert.equal(commandFor(other, agent), undefined)
+      const { fx, screen, action, take, id, localID, board } = await setup(
+        t,
+        true,
+        false,
+        agent === 'Claude Code',
+      )
+      const codex = agent === 'Codex',
+        agy = agent === 'Antigravity'
+      const session = codex ? id : localID,
+        term = codex ? fx.remote : fx.local
+      const field = codex ? 'body' : 'localBody'
+      Object.assign(term, { cols: 100, rows: 40 })
+      const read = () => screen({ session })
+      if (!codex && !agy) fx.localBody = [rule, '❯ ', rule, '  ? for shortcuts'].join('\n')
+      const original = fx[field]
+      term.status.state = 'working'
+      assert.equal((await read()).canReset, false)
+      term.status.state = 'idle'
+      assert.equal((await read()).canReset, true)
+      assert.ok(!(await screen({ session, history: true })).canReset)
+      fx[field] = codex
+        ? original.replace('Ask Codex to do anything', '草稿')
+        : agy
+          ? agyScreen('> 草稿')
+          : original.replace('❯ ', '❯ 草稿')
+      assert.equal((await read()).canReset, false)
+      fx[field] = original
+      board.ingest({ session, type: 'stop', id: 'needs-review', title: '上一轮结果' })
+      const unread = board.unreadResult(session)
+      const msg = { ...(await take(session)), text: '/new', confirmed: true }
+      assert.equal((await read()).canReset, false)
+      const keys = []
+      fx.viewer = (value) => {
+        keys.push(value)
+        if (value === '\r') fx[field] = original
+        else if (codex)
+          fx.body = original.replace(
+            '› Ask Codex to do anything',
+            '› /clear  clear the terminal and start a new chat\n\n› /clear',
+          )
+        else if (agy)
+          fx.localBody = agyScreen('> /clear').replace(
+            '\uee9c',
+            '> /clear  Clear conversation and start a new one\n\n  ↑/↓ Navigate · enter Select · tab Complete\n\uee9c',
+          )
+        else
+          fx.localBody =
+            '  ❯ /clear       Start a new session with empty context; loops carry over\n' +
+            original.replace('❯ ', '❯ /clear')
+      }
+      for (const extra of [
+        { confirmed: false },
+        { confirmed: undefined },
+        { delivery: 'queue' },
+        { files: [{ name: 'test.md', data: 'YWJj' }] },
+        { text: '/clear now' },
+      ])
+        assert.ok((await action('reply', { ...msg, ...extra })).code >= 400)
+      fx[field] = '新内容\n' + original
+      assert.equal((await action('reply', msg)).code, 409)
+      fx[field] = original
+      assert.deepEqual(keys, [])
+      const result = await action('reply', msg)
+      assert.equal(result.command, '/clear', result.error)
+      assert.equal(result.menuToken, undefined)
+      assert.equal((await action('reply', msg)).code, 409)
+      assert.deepEqual(keys, ['\x1b[200~/clear\x1b[201~', '\r'])
+      assert.deepEqual(fx.sends, [])
+      assert.ok((await read()).ready)
+      assert.equal(board.task(unread.id).status, 'open')
+    },
+  )
+}
+
+for (const agent of ['Codex', 'Antigravity', 'Claude Code']) {
+  test(
+    agent + ' interrupts only the displayed generating turn once, never typing into a changed editor',
+    async (t) => {
+      const { fx, screen, action, localID, id } = await setup(t, true, false, agent === 'Claude Code')
+      const codex = agent === 'Codex',
+        agy = agent === 'Antigravity'
+      const term = codex ? fx.remote : fx.local
+      const field = codex ? 'body' : 'localBody'
+      Object.assign(term, { cols: 100, rows: 40 })
+      const session = codex ? id : localID
+      const read = () => screen({ session })
+      const keys = []
+      fx.viewer = (key) => keys.push(key)
+      const idle = codex
+        ? fx.body
+        : agy
+          ? agyScreen().replace('main', 'Idle')
+          : [rule, '❯ ', rule, '  ? for shortcuts'].join('\n')
+      const busy = codex
+        ? '• Working (2s • esc to interrupt)\n\n' + idle
+        : agy
+          ? idle.replace('Idle', 'Working')
+          : idle.replace(
+              '? for shortcuts',
+              '⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← for agents',
+            )
+      fx[field] = busy
+      assert.equal((await read()).canInterrupt, false)
+      term.status.state = 'working'
+      const live = await read()
+      assert.equal(live.canInterrupt, true)
+      assert.ok(!(await screen({ session, history: true })).canInterrupt)
+      const stop = (extra = {}) => action('interrupt', { session, revision: live.revision, ...extra })
+      for (const extra of [
+        { revision: 'old' },
+        { text: 'do not type' },
+        { images: ['x'] },
+        { files: [{}] },
+        { delivery: 'queue' },
+      ])
+        assert.ok((await stop(extra)).code >= 400)
+      fx[field] = idle
+      assert.equal((await read()).canInterrupt, false)
+      assert.equal((await stop()).code, 409)
+      fx[field] = busy
+      term.status.state = 'done'
+      assert.equal((await stop()).code, 409)
+      term.status.state = 'working'
+      term.turn++
+      assert.equal((await stop()).code, 409)
+      term.turn--
+      term.reported = false
+      assert.equal((await read()).canInterrupt, false)
+      term.reported = true
+      let reads = 0
+      fx.onRead = () => {
+        if (++reads === 2)
+          fx[field] = busy.replace(
+            codex ? 'Ask Codex to do anything' : agy ? '\n>\n' : '❯ ',
+            codex ? '草稿' : agy ? '\n> 草稿\n' : '❯ 草稿',
+          )
+      }
+      assert.equal((await stop()).code, 409)
+      assert.deepEqual(keys, [])
+      fx[field] = '新增的输出\n' + busy
+      assert.equal((await read()).revision, live.revision)
+      assert.equal((await stop()).ok, true)
+      assert.equal((await stop()).code, 409)
+      term.rows++
+      assert.equal((await read()).canInterrupt, false)
+      term.turn++
+      term.status_ms++
+      assert.equal((await read()).canInterrupt, true)
+      assert.deepEqual(keys, [codex ? '\x1b' : '\x03'])
+      assert.deepEqual(fx.sends, [])
+    },
+  )
+}
+
+const codexUpgrade = [
+  '  Update available · 0.178.0 → 0.179.0',
+  '  Release notes: https://github.com/openai/codex/releases/latest',
+  '',
+  '› 1. Update now (runs `sh -c example',
+  '  install`)',
+  '  2. Skip',
+  '  3. Skip until next version',
+  '',
+  '  enter continue · esc skip',
+].join('\n')
+
+test('a remote Codex launch without a foreground or first report is bound only by the verified update screen', async (t) => {
+  const { fx, action, screen, state, id, board } = await setup(t)
+  const term = fx.remote
+  Object.assign(term, {
+    status: null,
+    status_ms: null,
+    turn: 0,
+    cols: 100,
+    rows: 40,
+    argv: [
+      'sh',
+      '-c',
+      'shell=${SHELL:-/bin/sh}\ncase "${shell##*/}" in\n  *) exec sh -c \'"$@"; exec "${SHELL:-sh}" -i\' sh "$@" ;;\nesac',
+      'sh',
+      'codex',
+    ],
+    labels: { 'herdr.space': 's1', 'herdr.tab': 'tab1' },
+  })
+  const refresh = async () => {
+    fx.stream.write('{"jsonrpc":"2.0","method":"event","params":{"kind":"status"}}\n')
+    await delay(180)
+  }
+  fx.body = 'shell content must not reach the browser'
+  await refresh()
+  assert.equal((await state()).agents.find((a) => a.id === id)?.status, 'offline')
+  assert.equal((await screen()).code, 409)
+  fx.body = codexUpgrade
+  await refresh()
+  assert.equal((await state()).agents.find((a) => a.id === id)?.status, 'update')
+  assert.doesNotMatch(
+    JSON.stringify(board.state()),
+    /判断执行状态|Update available|0\.179\.0|example install/,
+  )
+  const live = await screen()
+  assert.deepEqual(live.interaction, { kind: 'update', start: 0, from: '0.178.0', to: '0.179.0' })
+  assert.equal(live.ready, false)
+  assert.equal((await screen({ history: true })).code, 409)
+  const keys = []
+  fx.viewer = (k) => keys.push(k)
+  const skip = (patch = {}) =>
+    action('interact', { revision: live.revision, choice: 'skipUpdate', confirmed: true, ...patch })
+  for (const patch of [
+    { confirmed: false },
+    { choice: 0 },
+    { choice: 'select' },
+    { text: 'upgrade' },
+    { files: [{}] },
+    { revision: 'old' },
+  ])
+    assert.equal((await skip(patch)).code, 409)
+  let reads = 0
+  fx.onRead = () => {
+    if (++reads === 2) fx.body = codexUpgrade.replace('0.179.0', '0.180.0')
+  }
+  assert.equal((await skip()).code, 409)
+  fx.body = codexUpgrade
+  term.labels['herdr.tab'] = 'replaced'
+  assert.equal((await skip()).code, 409)
+  term.labels['herdr.tab'] = 'tab1'
+  assert.deepEqual(keys, [])
+  assert.equal((await skip()).ok, true)
+  assert.equal((await skip()).code, 409)
+  assert.deepEqual(keys, ['\x1b'])
+  assert.deepEqual(fx.sends, [])
+  term.status = { state: 'idle', app: 'codex' }
+  term.status_ms = 500
+  fx.body = '› Ask Codex to do anything\n  gpt-5 default · ~/project'
+  await refresh()
+  assert.equal((await screen()).ready, true)
+  assert.equal((await state()).agents.find((a) => a.id === id).status, 'idle')
+  assert.equal((await state()).tasks.length, 0)
+})
+test('startup menu requires the complete native Codex widget, never prose or other agents', async (t) => {
+  const { fx, localID, screen, action } = await setup(t)
+  fx.remote.cols = 100
+  fx.remote.rows = 40
+  fx.localBody = codexUpgrade
+  assert.ok(!(await screen({ session: localID })).interaction)
+  for (const text of [
+    '› quoted\n' + codexUpgrade,
+    codexUpgrade + '\n› Ask Codex',
+    codexUpgrade.replace('esc skip', 'esc cancel'),
+    codexUpgrade.replace('2. Skip', '2. Go'),
+    codexUpgrade.replace('  2.', '› 2.'),
+    codexUpgrade.replace('openai/codex', 'another/codex'),
+  ]) {
+    fx.body = text
+    const s = await screen()
+    assert.ok(!s.interaction)
+    assert.equal(
+      (await action('interact', { choice: 'skipUpdate', revision: s.revision, confirmed: true })).code,
+      409,
+    )
+  }
+  fx.body = codexUpgrade
+  fx.remote.status.state = 'working'
+  assert.ok(!(await screen()).interaction)
+  fx.remote.status.state = 'idle'
+  assert.equal((await screen()).interaction.kind, 'update')
+})
+
+test('Claude Code and agy startup notices do not turn into actionable Codex updates', async (t) => {
+  for (const claude of [true, false]) {
+    const { fx, localID, screen, action } = await setup(t, true, false, claude)
+    fx.localBody = codexUpgrade
+    const view = await screen({ session: localID })
+    assert.ok(!view.interaction)
+    assert.equal(
+      (
+        await action('interact', {
+          session: localID,
+          revision: view.revision,
+          choice: 'skipUpdate',
+          confirmed: true,
+        })
+      ).code,
+      409,
+    )
+  }
+})
+
+test('AGY folded command previews cannot be approved, replayed or expanded on changed screens', async (t) => {
+  const { fx, screen, action, localID: session, state } = await setup(t)
+  fx.local.status.state = 'blocked'
+  fx.local.status.kind = 'permission'
+  fx.localBody = foldedCommand()
+  const s = await screen({ session })
+  assert.equal(s.interaction?.hiddenLines, 2)
+  assert.equal(s.contextUsed, 36)
+  assert.equal(s.model, 'Neon High')
+  assert.equal(s.interaction.expandable, true)
+  const act = (choice) => action('interact', { session, choice, revision: s.revision, confirmed: true })
+  for (const choice of [0, 1, 2, 'open']) assert.equal((await act(choice)).code, 409)
+  const keys = []
+  fx.viewer = (k) => {
+    keys.push(k)
+    fx.localBody = foldedCommand(0, true)
+  }
+  assert.equal((await act('expand')).code, 200)
+  assert.equal((await act('expand')).code, 409)
+  assert.equal((await act(3)).code, 409)
+  assert.deepEqual(keys, ['\x07'])
+  assert.deepEqual(
+    (await screen({ session })).interaction.choices.map((c) => c.index),
+    [0, 3],
+  )
+  assert.doesNotMatch(JSON.stringify(await state()), /ROOT=|report.txt/)
+  assert.deepEqual(fx.sends, [])
+})
+
+for (const claude of [false, true])
+  test(
+    (claude ? 'Claude' : 'Codex') + ' command approval is scoped to a reported permission and full screen',
+    async (t) => {
+      const { fx, screen, action, id, localID } = await setup(t, true, false, true)
+      const session = claude ? localID : id
+      const terminal = claude ? fx.local : fx.remote
+      Object.assign(terminal, { cols: 100, rows: 40 })
+      terminal.status.state = 'blocked'
+      const body = claude ? 'localBody' : 'body'
+      const border = '╌'.repeat(100)
+      const preview = claude
+        ? [
+            rule,
+            ' Bash command',
+            ' Print sample lines',
+            '',
+            border,
+            ' │ printf sample',
+            border,
+            '',
+            ' Do you want to proceed?',
+            ' ❯ 1. Yes',
+            '   2. Yes, and switch to auto mode · auto mode handles these prompts for you',
+            '   3. No',
+            '',
+            ' tab to amend · esc to cancel',
+          ]
+        : [
+            '  Would you like to run the following command?',
+            '',
+            '  Environment: local',
+            '',
+            '  Reason: Print sample lines?',
+            '',
+            '  $ printf sample',
+            '',
+            '',
+            '› 1. Yes, proceed (y)',
+            "  2. Yes, and don't ask again for commands that start with \`printf\` (p)",
+            '  3. No, and tell Codex what to do differently (esc)',
+            '',
+            '  Press enter to confirm or esc to cancel',
+          ]
+      const full = preview.join('\n')
+      fx[body] = full
+      terminal.status.kind = 'question'
+      assert.equal((await screen({ session })).interaction, undefined)
+      terminal.status.kind = 'permission'
+      const view = await screen({ session })
+      assert.equal(view.interaction?.kind, 'command')
+      assert.deepEqual(
+        view.interaction.choices.map((c) => c.index),
+        [0, 2],
+      )
+      assert.match(view.interaction.detail, /printf sample/)
+      const submit = (choice) =>
+        action('interact', { session, revision: view.revision, choice, confirmed: true })
+      for (const choice of [1, 3, 'expand', 'open', [0]]) assert.equal((await submit(choice)).code, 409)
+      fx[body] = full.replace('printf sample', 'printf changed')
+      assert.equal((await submit(0)).code, 409)
+      fx[body] = preview.slice(4).join('\n')
+      assert.deepEqual(
+        (await screen({ session })).interaction?.choices.map((c) => c.index),
+        [2],
+      )
+      fx[body] = full + '\n> text'
+      assert.equal((await screen({ session })).interaction, undefined)
+      fx[body] = full.replace('1. Yes', '1. Always')
+      assert.equal((await screen({ session })).interaction, undefined)
+      fx[body] = full
+      const keys = []
+      fx.viewer = (k) => {
+        keys.push(k)
+        if (k === '\x1b[B'.repeat(2))
+          fx[body] = claude
+            ? full.replace('❯ 1', '  1').replace('   3', ' ❯ 3')
+            : full.replace('› 1', '  1').replace('  3', '› 3')
+        if (k === '\r') terminal.status.state = 'done'
+      }
+      assert.equal((await submit(2)).code, 200)
+      assert.deepEqual(keys, ['\x1b[B'.repeat(2), '\r'])
+    },
+  )
+
+test('AGY page navigation never submits, answers advance within one blocked turn and stale choices cannot replay', async (t) => {
+  const { fx, localID: session, screen, action, state } = await setup(t)
+  fx.local.status.state = 'blocked'
+  fx.local.status.kind = 'question'
+  fx.localBody = agyForm()
+  const keys = []
+  fx.viewer = (k) => {
+    keys.push(k)
+    if (k === '\x1b[C') fx.localBody = agyForm(2)
+    else if (k === '\x1b[D') fx.localBody = agyForm()
+    else if (k === '\x1b[B') fx.localBody = agyForm(1, 1)
+    else if (k === '\r' && fx.localBody === agyForm(1, 1)) {
+      fx.local.status_ms++
+      fx.localBody = agyForm(2)
+    } else if (k === '\r' && fx.localBody === agyForm(2)) {
+      fx.local.status.state = 'working'
+      fx.localBody = agyScreen()
+    }
+  }
+  const first = await screen({ session })
+  assert.equal(first.interaction?.count, 2)
+  const act = (view, choice) =>
+    action('interact', { session, revision: view.revision, choice, confirmed: true })
+  for (const invalid of [3, 'previous', 'skip', 'expand', 'back'])
+    assert.equal((await act(first, invalid)).code, 409)
+  fx.localBody = agyForm().replace('暂停发版', '立即发布')
+  assert.equal((await act(first, 2)).code, 409)
+  assert.deepEqual(keys, [])
+  fx.localBody = agyForm().replace('44m', '43m')
+  assert.ok((await act(first, 'next')).ok)
+  const preview = await screen({ session })
+  assert.equal(preview.interaction.number, 2)
+  assert.equal((await act(first, 0)).code, 409)
+  assert.ok((await act(preview, 'previous')).ok)
+  assert.deepEqual(keys, ['\x1b[C', '\x1b[D'])
+  const step = await act(await screen({ session }), 1)
+  assert.ok(step.more, step.error)
+  assert.equal((await act(first, 1)).code, 409)
+  const last = await screen({ session })
+  assert.equal(last.interaction.number, 2)
+  assert.ok((await act(last, 0)).ok)
+  assert.deepEqual(keys, ['\x1b[C', '\x1b[D', '\x1b[B', '\r', '\r'])
+  assert.doesNotMatch(JSON.stringify(await state()), /暂停发版|目标版本号/)
+})
+
+test('gateway keeps remote native pages pinned to the matching record without granting local previews', async (t) => {
+  const { fx, screen } = await setup(t)
+  const text =
+    'A long and unique response that matches the live terminal and includes [report](/tmp/outputs/preview.png)'
+  Object.assign(fx.remote, { cwd: '/project', cols: 100, rows: 40 })
+  fx.body =
+    '› question\n• A long and unique response that matches the live terminal and includes report\n› Ask Codex to do anything'
+  let binding = 'a'.repeat(64),
+    calls = 0
+  fx.worker = (p) => {
+    calls++
+    assert.equal(p.on, 'private-host')
+    const input = JSON.parse(Buffer.from(p.input, 'base64').toString())
+    assert.equal(input.root, 22)
+    const page = {
+      messages: [{ role: 'assistant', text: input.before ? 'earlier' : text }],
+      binding,
+      before: input.before ? 0 : 25,
+    }
+    return { code: 0, stdout: Buffer.from(JSON.stringify(page)).toString('base64') }
+  }
+  const data = await screen()
+  assert.equal(data.messages?.[0].text, text)
+  assert.equal(JSON.stringify(data).includes(binding), false)
+  assert.ok(data.nativeKey)
+  const still = await screen({ nativeKey: data.nativeKey })
+  assert.equal(still.sameMessages, true)
+  assert.equal(still.messages, undefined)
+  assert.equal(calls, 1)
+  const cursor = data.historyPage.next
+  const reads = fx.reads.length
+  assert.equal((await screen({ history: true, cursor })).messages[0].text, 'earlier')
+  assert.equal(fx.reads.length, reads, 'native pagination must not depend on the screen')
+  binding = 'b'.repeat(64)
+  assert.equal((await screen({ history: true, cursor })).code, 409)
+  assert.equal(calls, 3)
+  assert.ok(fx.reads.every((p) => p.lines === 0))
+  fx.remote.turn++
+  const next = await screen({ nativeKey: data.nativeKey })
+  assert.equal(next.sameMessages, undefined)
+  assert.equal(calls, 4)
+  fx.remote.status.state = 'blocked'
+  await screen()
+  assert.equal(calls, 4)
+  assert.deepEqual(fx.sends, [])
+})
+
+test('Herdr viewport changes keep the same conversation and original cursor but never reuse write revisions', async (t) => {
+  const { fx, screen, action } = await setup(t)
+  Object.assign(fx.remote, { cwd: '/project', cols: 100, rows: 40 })
+  fx.remote.status.state = 'done'
+  const answer = 'A complete response long enough to verify against the latest assistant message.'
+  fx.body =
+    '› question\n• ' +
+    answer +
+    '\n  Worked for <1s • 11:11 AM\n› Ask Codex to do anything\n  gpt-5 default · ~/project'
+  let binding = 'a'.repeat(64)
+  let proof
+  fx.worker = (p) => {
+    const input = JSON.parse(Buffer.from(p.input, 'base64').toString())
+    proof ??= input.proof
+    const payload =
+      input.proof === proof
+        ? {
+            messages: [{ role: 'assistant', text: input.before ? 'earlier' : answer }],
+            binding,
+            before: input.before ? 0 : 25,
+          }
+        : null
+    return { code: 0, stdout: Buffer.from(JSON.stringify(payload)).toString('base64') }
+  }
+  const latest = await screen()
+  assert.equal(latest.messages?.find((m) => m.role === 'assistant')?.text, answer)
+  const cursor = latest.historyPage.next
+  fx.body =
+    '› old question\n• Earlier reply\n       ↓ Back to bottom · esc\n\n› Ask Codex to do anything\n  gpt-5 default · ~/project\n  enter/esc latest · ? shortcuts'
+  fx.remote.status.state = 'idle'
+  fx.remote.status_ms++
+  const moved = await screen({ nativeKey: latest.nativeKey })
+  assert.ok(latest.viewId)
+  assert.equal(moved.viewId, latest.viewId)
+  assert.equal(moved.scrolled, true)
+  assert.equal(moved.messages.at(-1).text, answer)
+  assert.match(moved.text, /Earlier reply/)
+  assert.notEqual(moved.revision, latest.revision)
+  assert.ok(latest.draftContext)
+  assert.equal(moved.draftContext, latest.draftContext)
+  const oldBody = fx.body
+  fx.body = oldBody.replace('gpt-5 default', 'gpt-5 high')
+  assert.notEqual((await screen()).draftContext, latest.draftContext)
+  fx.body = oldBody
+  assert.equal((await action('take', { revision: latest.revision })).code, 409)
+  assert.equal((await screen({ history: true, cursor })).messages[0].text, 'earlier')
+  binding = 'b'.repeat(64)
+  assert.equal((await screen({ history: true, cursor })).code, 409)
+  assert.equal((await screen()).messages, undefined)
+  fx.remote.turn++
+  const next = await screen()
+  assert.notEqual(next.viewId, latest.viewId)
+  assert.equal(next.messages, undefined)
+  assert.ok(fx.reads.every((p) => p.lines === 0))
+  assert.deepEqual(fx.sends, [])
+})
+
+for (const claude of [false, true]) {
+  const agent = claude ? 'Claude Code' : 'Antigravity'
+  test(
+    agent + ' uses its process-bound transcript while Herdr scrolls and drops it on session replacement',
+    async (t) => {
+      const { fx, screen, localID } = await setup(t, true, false, claude)
+      fx.local.cwd = '/project'
+      fx.local.status.state = 'done'
+      const question = '核对这份报告的第一项'
+      const answer = '已经完成全部检查，最后一项也已经复核并记录在最新的报告里面。'
+      const messages = [
+        { role: 'user', text: question },
+        { role: 'assistant', text: answer },
+      ]
+      fx.localBody = claude ? '❯ ' + question + '\n● ' + answer : '> ' + question + '\n' + answer
+      let binding = 'a'.repeat(64)
+      fx.worker = () => ({
+        code: 0,
+        stdout: Buffer.from(JSON.stringify({ messages, binding, before: 0 })).toString('base64'),
+      })
+      const read = () => screen({ session: localID })
+      const initial = await read()
+      assert.deepEqual(initial.messages, messages)
+      for (const hint of ['Jump to bottom · fn+↓ to scroll', 'Jump to bottom (click) ↓']) {
+        fx.localBody = claude
+          ? ['❯ Earlier', '  Older reply    ' + hint, '', rule, '❯\u00a0', rule, '  ? for shortcuts'].join(
+              '\n',
+            )
+          : agyScreen().replace('回答正文', '旧的回复')
+        const moved = await read()
+        assert.equal(moved.scrolled, claude)
+        assert.deepEqual(moved.messages, messages)
+        assert.equal(moved.recordId, initial.recordId)
+        assert.equal(moved.viewId, initial.viewId)
+      }
+      binding = 'b'.repeat(64)
+      assert.equal((await read()).messages, undefined)
+      fx.local.turn++
+      const next = await read()
+      assert.notEqual(next.viewId, initial.viewId)
+      assert.equal(next.messages, undefined)
+      assert.ok(fx.reads.every((p) => p.lines === 0))
+      assert.deepEqual(fx.sends, [])
+    },
+  )
+}
+
+for (const agent of ['Codex', 'Antigravity', 'Claude Code']) {
+  test(agent + ' polls a working record behind a frozen viewport and never sends input', async (t) => {
+    const codex = agent === 'Codex',
+      claude = agent === 'Claude Code'
+    const { fx, screen, localID } = await setup(t, true, false, claude)
+    const terminal = codex ? fx.remote : fx.local
+    Object.assign(terminal, { cwd: '/project', cols: 100, rows: 40 })
+    terminal.status.state = 'working'
+    const earlier = '一个历史回复的末尾包含足够长的独立内容，用于确认这是原生会话中上滚的片段。'
+    if (codex)
+      fx.body =
+        '› question\n• ' +
+        earlier +
+        '\n     New activity · ↓ Back to bottom · esc\n\n› Ask Codex to do anything\n  gpt-5 default · ~/project'
+    else
+      fx.localBody = claude
+        ? [
+            '❯ Earlier',
+            '  ' + earlier + '  Jump to bottom (click) ↓',
+            '',
+            rule,
+            '❯ ',
+            rule,
+            '  esc to interrupt',
+          ].join('\n')
+        : agyScreen().replace('回答正文', earlier)
+    let calls = 0
+    fx.worker = () => {
+      const messages = [
+        { role: 'assistant', text: earlier },
+        { role: 'user', text: '现在在进行到哪一步了' },
+        { role: 'assistant', text: '更新' + ++calls },
+      ]
+      return {
+        code: 0,
+        stdout: Buffer.from(
+          JSON.stringify({
+            messages,
+            direct: true,
+            source: 'a'.repeat(64),
+            binding: String(calls).repeat(64),
+            before: 0,
+          }),
+        ).toString('base64'),
+      }
+    }
+    const read = () => screen(codex ? {} : { session: localID })
+    const first = await read(),
+      second = await read()
+    assert.equal(first.scrolled, true)
+    assert.equal(first.messages.at(-1).text, '更新1')
+    assert.equal(first.nativeKey, undefined)
+    assert.ok(first.sourceId)
+    assert.equal(second.sourceId, first.sourceId)
+    assert.equal(second.viewId, first.viewId)
+    assert.notEqual(second.recordId, first.recordId)
+    assert.equal(second.text, first.text)
+    assert.equal(second.messages.at(-1).text, '更新2')
+    assert.ok(fx.reads.every((r) => r.lines === 0))
+    assert.deepEqual(fx.sends, [])
+  })
+}
+
+test('recover a centered Codex permission dialog without granting on read, takeover or cancellation', async (t) => {
+  const { fx, screen, action } = await setup(t)
+  Object.assign(fx.remote, { cols: 120, rows: 40 })
+  const idle = fx.body,
+    keys = []
+  fx.body = centeredAccess()
+  fx.viewer = (key) => {
+    keys.push(key)
+    fx.body = idle
+  }
+  const view = await screen()
+  assert.equal(view.resumeMenu, 'permissions')
+  assert.ok(view.fullAccessPending && view.overlay && !view.ready && !view.canPermissions && !view.canReset)
+  assert.equal(
+    (await action('permissions', { choice: 'Full Access', confirmed: true, revision: view.revision })).code,
+    409,
+  )
+  const { menuToken } = await action('menu', { choice: 'resume', confirmed: true, revision: view.revision })
+  const mine = await screen({ menuToken })
+  assert.ok(mine.modelMenu.fullAccess)
+  const args = { menuToken, revision: mine.revision }
+  for (const choice of ['Full Access', 'Read Only', 'open'])
+    assert.equal((await action('permissions', { ...args, choice })).code, 409)
+  fx.body = fx.body.replace('this session', 'every session')
+  assert.equal((await action('permissions', { ...args, choice: 'Full Access', confirmed: true })).code, 409)
+  assert.deepEqual(keys, [])
+  fx.body = centeredAccess()
+  assert.ok((await action('permissions', { ...args, choice: 'cancel' })).ok)
+  assert.deepEqual(keys, ['\x1b'])
+  assert.ok((await screen()).ready)
+})
+
+for (const claude of [true, false])
+  test(
+    (claude ? 'Claude Code' : 'Antigravity') +
+      ' only cycles one native permission mode and never adopts the Codex dialog',
+    async (t) => {
+      const { fx, localID: session, screen, action } = await setup(t, true, false, claude)
+      const cc = (mode) => [rule, '❯ ', rule, '  ' + mode].join('\n')
+      fx.localBody = claude ? cc('? for shortcuts') : agyScreen()
+      const view = await screen({ session })
+      assert.ok(view.canPermissions)
+      const keys = []
+      fx.viewer = (key) => {
+        keys.push(key)
+        fx.localBody = claude
+          ? cc('⏸ plan mode on (shift+tab to cycle)')
+          : agyScreen('> Plan mode: research & plan only (shift+tab to cycle)')
+      }
+      const request = { session, revision: view.revision, confirmed: true }
+      assert.equal((await action('permissions', { ...request, choice: 'Full Access' })).code, 409)
+      assert.equal((await action('permissions', { ...request, choice: 'nextMode' })).permissionMode, 'plan')
+      fx.localBody = centeredAccess()
+      const blocked = await screen({ session })
+      assert.ok(!blocked.fullAccessPending && !blocked.canPermissions)
+      assert.deepEqual(keys, ['\x1b[Z'])
+    },
+  )
+
+for (const agent of ['Codex', 'Antigravity', 'Claude Code']) {
+  test(
+    agent + ' reads original text without a terminal paint but never authorizes input from a log',
+    async (t) => {
+      const { fx, screen, action, id, localID } = await setup(t, true, false, agent === 'Claude Code')
+      const session = agent === 'Codex' ? id : localID
+      const target = agent === 'Codex' ? fx.remote : fx.local
+      Object.assign(target, { cwd: '/project', cols: 100, rows: 40 })
+      const messages = [
+        { role: 'user', text: '继续检查' },
+        { role: 'assistant', text: '只读时也能看见这条回复' },
+      ]
+      let direct = true
+      fx.worker = () => ({
+        code: 0,
+        stdout: Buffer.from(
+          JSON.stringify({ direct, source: 'f'.repeat(64), binding: 'a'.repeat(64), messages, before: 0 }),
+        ).toString('base64'),
+      })
+      fx.noScreen = true
+      const result = await screen({ session })
+      assert.deepEqual(result.messages, messages)
+      assert.equal(result.ready, false)
+      assert.equal(result.revision, undefined)
+      assert.notEqual((await action('take', { session, revision: result.revision })).code, 200)
+      direct = false
+      assert.equal((await screen({ session })).messages, undefined)
+      assert.deepEqual(fx.sends, [])
+    },
+  )
+}
+
+for (const agent of ['Codex', 'Antigravity', 'Claude Code']) {
+  test(
+    agent + ' keeps saved messages and only adds a live continuation after the exact latest prompt',
+    async (t) => {
+      const { fx, id, localID, screen } = await setup(t, true, false, agent === 'Claude Code')
+      const session = agent === 'Codex' ? id : localID
+      const target = agent === 'Codex' ? fx.remote : fx.local
+      Object.assign(target, { cwd: '/project', cols: 100, rows: 40 })
+      target.status.state = 'working'
+      const question = '请帮我复核这个项目的第三份报告'
+      const messages = [
+        { role: 'assistant', text: '这是屏幕上看不到的第一段原文。' },
+        { role: 'user', text: question },
+      ]
+      fx.worker = () => ({
+        code: 0,
+        stdout: Buffer.from(
+          JSON.stringify({
+            messages,
+            binding: 'b'.repeat(64),
+            direct: true,
+            source: 'a'.repeat(64),
+            before: 10,
+          }),
+        ).toString('base64'),
+      })
+      const set = (q, part) => {
+        if (agent === 'Codex')
+          fx.body =
+            '› ' +
+            q +
+            '\n• ' +
+            part +
+            '\n• Working (3s • esc to interrupt)\n› Ask Codex to do anything\n  gpt-5 default · ~/project'
+        else if (agent === 'Claude Code')
+          fx.localBody = ['❯ ' + q, '⏺ ' + part, rule, '❯ ', rule, '  esc to interrupt'].join('\n')
+        else
+          fx.localBody = agyScreen()
+            .replace('回答正文', '> ' + q + '\n\n● ' + part)
+            .replace('│ main', '│ Working')
+      }
+      set(question, '这是新生成的部分')
+      const data = await screen({ session })
+      assert.deepEqual(data.messages, messages)
+      assert.equal(data.stream?.at(-1).text, '这是新生成的部分')
+      set('另外一个问题', '不属于这一轮')
+      assert.equal((await screen({ session })).stream, undefined)
+      assert.deepEqual(fx.sends, [])
+    },
+  )
+}
+
+test('unmarked agy scroll cannot suppress new records in the same verified process', async (t) => {
+  const { fx, localID, screen } = await setup(t)
+  fx.local.cwd = '/project'
+  fx.local.status.state = 'working'
+  const read = () => screen({ session: localID })
+  const answer = 'After checking these results, the latest step has completed successfully.'
+  fx.localBody = agyScreen().replace('回答正文', answer)
+  let source = 'c'.repeat(64),
+    next = false
+  fx.worker = () => ({
+    code: 0,
+    stdout: Buffer.from(
+      JSON.stringify({
+        messages: [
+          { role: 'assistant', text: answer },
+          ...(next ? [{ role: 'assistant', text: '后台已经继续生成新的结果' }] : []),
+        ],
+        binding: (next ? 'b' : 'a').repeat(64),
+        direct: true,
+        source,
+        before: 0,
+      }),
+    ).toString('base64'),
+  })
+  const first = await read()
+  assert.equal(first.messages.at(-1).text, answer)
+  next = true
+  fx.localBody = agyScreen().replace('回答正文', '截断的旧表格')
+  const updated = await read()
+  assert.equal(updated.messages?.at(-1).text, '后台已经继续生成新的结果')
+  assert.equal(updated.sourceId, first.sourceId)
+  source = 'd'.repeat(64)
+  assert.equal((await read()).messages, undefined)
+})
+
+for (const agent of ['Codex', 'Antigravity', 'Claude Code']) {
+  test(agent + ' transcript is independent of terminal paint, actions and history', async (t) => {
+    const { fx, id, localID, api, screen } = await setup(t, true, false, agent === 'Claude Code')
+    const codex = agent === 'Codex',
+      session = codex ? id : localID
+    const term = codex ? fx.remote : fx.local
+    Object.assign(term, { cwd: '/project', rows: 40, cols: 120 })
+    const read = (cursor) => api('transcript', { session, cursor })
+    let revision = 1
+    fx.worker = (p) => {
+      const { before } = JSON.parse(Buffer.from(p.input, 'base64'))
+      const messages = [{ role: 'assistant', text: before ? '更早的记录' : '原始消息' + revision }]
+      return {
+        code: 0,
+        stdout: Buffer.from(
+          JSON.stringify({
+            direct: true,
+            source: 'd'.repeat(64),
+            binding: String(revision).repeat(64),
+            messages,
+            before: before ? 0 : 50,
+          }),
+        ).toString('base64'),
+      }
+    }
+    fx.noScreen = true
+    const saved = await read()
+    assert.equal(saved.code, 200)
+    assert.deepEqual(saved.messages, [{ role: 'assistant', text: '原始消息1' }])
+    assert.ok(saved.sourceId && saved.historyPage.next)
+    for (const field of ['text', 'stream', 'revision', 'ready', 'interaction', 'lease'])
+      assert.equal(field in saved, false)
+    const cursor = saved.historyPage.next
+    assert.equal((await read(cursor)).messages[0].text, '更早的记录')
+    assert.equal((await read({ ...cursor, offset: 20 })).code, 409)
+    revision++
+    term.status.state = 'working'
+    const latest = await read()
+    assert.equal(latest.sourceId, saved.sourceId)
+    assert.equal(latest.messages[0].text, '原始消息2')
+    assert.equal((await read(cursor)).code, 409)
+    assert.deepEqual(fx.reads, [])
+    fx.noScreen = false
+    fx.body = fx.localBody = '› 1. Cancel task\n   2. Run in background\n执行菜单与文本绝不能进入对话'
+    fx.worker = () => ({ code: 1 })
+    const pending = await read()
+    assert.equal(pending.state, 'syncing')
+    assert.doesNotMatch(JSON.stringify(pending), /Cancel task|执行菜单/)
+    assert.equal((await api('transcript', { session, source: 'foreign' })).code, 400)
+    assert.equal((await api('transcript', { session }, { cookie: 'no' })).code, 401)
+    assert.equal((await screen({ session, controlsOnly: true })).messages, undefined)
+    assert.deepEqual(fx.sends, [])
+  })
+}
+test('Codex task menu is an interaction, never a draft or an unguarded Enter', async (t) => {
+  const { fx, screen, action } = await setup(t)
+  Object.assign(fx.remote, { cwd: '/project', cols: 120, rows: 40 })
+  fx.remote.status.state = 'working'
+  const menu = (i) =>
+    [
+      '▸ Ran 5 commands',
+      '',
+      '1. Cancel task     Stop the current task and stay in Codex',
+      '2. Run in background   Exit Codex and leave the task running',
+      '3. Exit   Stop the current task and exit Codex',
+      '',
+      'enter select · esc back',
+    ]
+      .map((s) => (s.startsWith(i + '.') ? '› ' + s : s))
+      .join('\n')
+  const keys = []
+  const busy = '• Working (2s • esc to interrupt)\n\n' + fx.body
+  fx.body = menu(1)
+  const view = await screen()
+  assert.equal(view.interaction?.kind, 'stop-task')
+  assert.ok(!view.draft && !view.canInterrupt && !view.canFollowup)
+  const run = (choice, revision = view.revision) => action('interact', { choice, revision, confirmed: true })
+  fx.viewer = (key) => {
+    keys.push(key)
+    fx.body = busy
+  }
+  assert.equal((await run('exit')).code, 409)
+  fx.body = menu(2)
+  assert.equal((await run('cancelTask')).code, 409)
+  assert.equal((await screen()).interaction?.canCancel, false)
+  assert.deepEqual(keys, [])
+  assert.equal((await run('continueTask', (await screen()).revision)).ok, true)
+  assert.equal((await screen()).canInterrupt, true)
+  fx.body = menu(1)
+  assert.equal((await run('cancelTask', (await screen()).revision)).ok, true)
+  assert.deepEqual(keys, ['\x1b', '\r'])
+  assert.equal((await run('cancelTask')).code, 409)
+  for (const bad of [
+    menu(1).replace('stay', 'exit'),
+    menu(1) + '\n› editor',
+    menu(0),
+    menu(1).replace('2.', '› 2.'),
+  ]) {
+    fx.body = bad
+    assert.equal((await screen()).interaction, undefined)
+  }
+})
+
+test('board notices a queued question before opening the chat without changing execution or saving its body', async (t) => {
+  const { fx, state, board, id, api, screen } = await setup(t)
+  Object.assign(fx.remote, { cols: 100, rows: 40 })
+  fx.body = waiting
+  fx.remote.status.state = 'working'
+  fx.stream.write('{"jsonrpc":"2.0","method":"event","params":{"kind":"status"}}\n')
+  let snap
+  for (let i = 0; i < 60; i++) {
+    await delay(20)
+    snap = await state()
+    if (snap.agents.find((a) => a.id === id).pendingQuestion) break
+  }
+  assert.equal(snap.agents.find((a) => a.id === id).pendingQuestion, true)
+  assert.equal(snap.canContext, false)
+  assert.equal(board.agent(id).status, 'working')
+  assert.equal(snap.notices[0].session, id)
+  assert.ok(fx.reads.every((p) => p.lines === 0 && p.terminal === fx.remote.address))
+  assert.equal(snap.tasks.length, 0)
+  fx.body = liveQuestion
+  await screen({ controlsOnly: true })
+  const opened = await state()
+  assert.equal(opened.notices.length, 1)
+  assert.equal(opened.notices[0].id, snap.notices[0].id)
+  assert.doesNotMatch(JSON.stringify(opened), /需要在哪个环境验证|本地模拟/)
+  await api('action', { op: 'read' })
+  assert.ok((await state()).notices[0].seen)
+  fx.body = '› Ask Codex to do anything\n  gpt-5 default · ~/project'
+  await screen({ controlsOnly: true })
+  const end = await state()
+  assert.equal(end.notices.length, 0)
+  assert.equal(end.agents.find((a) => a.id === id).pendingQuestion, undefined)
+  assert.equal(board.agent(id).status, 'working')
+  assert.deepEqual(fx.sends, [])
 })

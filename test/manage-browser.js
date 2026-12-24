@@ -65,6 +65,23 @@ try {
       },
       launcher: {},
       sessions: {
+        transcript({ session, cursor }) {
+          return {
+            state: 'ready',
+            sourceId: session,
+            scope: session,
+            historyPage: cursor ? { prepend: true, reason: 'start' } : { next: { kind: 'messages' } },
+            messages: cursor
+              ? [{ role: 'assistant', text: '更早的历史' }]
+              : [
+                  { role: 'user', text: '检查这轮改动，告诉我还有什么要处理。' },
+                  {
+                    role: 'assistant',
+                    text: '已完成本轮检查，相关测试全部通过。\n\n- 桌面和手机布局正常\n- 未读状态在刷新后保留\n\n可以继续下一轮。',
+                  },
+                ],
+          }
+        },
         action(input) {
           if (input.op === 'take') return { ok: true, lease: 'compact', revision: 'checked' }
           submits.push(input)

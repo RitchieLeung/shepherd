@@ -564,3 +564,60 @@ test('a legacy Claude report received before any foreground sample does not dupl
   assert.equal(board.task(result.id).status, 'done')
   assert.equal(board.unreadResult(canonical), undefined)
 })
+
+test('quota reports are distinct from failures across agents and do not create blocking tasks', (t) => {
+  const { board, m } = setup(t)
+  for (const [app, msg] of [
+    [
+      'antigravity',
+      'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h46m37s.',
+    ],
+    ['codex', "You've hit your usage limit. Try again at 7:58 PM."],
+    ['claude-code', "You've hit your session limit · resets 7pm (Asia/Shanghai)"],
+  ]) {
+    const term = {
+      address: app,
+      state: 'live',
+      pid: 33,
+      created_ms: 11,
+      status_ms: 2500,
+      turn: 1,
+      reported: true,
+    }
+    const report = (msg, state = 'error') => api.coreRows([{ ...term, status: { app, state, msg } }])
+    const rows = report(msg)
+    assert.equal(rows[0].agent_status, 'quota')
+    assert.ok(!JSON.stringify(rows).includes(msg))
+    m.sync(rows)
+    assert.equal(board.state().tasks.length, 0)
+    assert.equal(report('Error: disk quota exceeded')[0].agent_status, 'error')
+    assert.equal(report('network timeout')[0].agent_status, 'error')
+    assert.equal(report(msg, 'working')[0].agent_status, 'working')
+    assert.equal(report(msg, 'blocked')[0].agent_status, 'blocked')
+  }
+})
+
+test('only the old unedited failure from the same quota report is resolved', (t) => {
+  const { board, m } = setup(t)
+  for (const [i, manual] of [false, true].entries()) {
+    const term = {
+      address: 't' + i,
+      state: 'live',
+      pid: 11,
+      created_ms: 1,
+      status_ms: 3000,
+      turn: 3,
+      reported: true,
+    }
+    const report = (msg) => api.coreRows([{ ...term, status: { app: 'agy', state: 'error', msg } }])
+    const [id] = m.sync(report('unknown')).keys()
+    const item = board.state().tasks.find((t) => t.session === id)
+    if (manual) board.action({ op: 'edit', id: item.id, rev: item.rev, title: '保留' })
+    const rows = report('Individual quota reached. Resets in 1h46m37s.')
+    assert.equal(rows[0].quotaReset, 6400000)
+    m.sync(rows)
+    assert.equal(board.task(item.id).status, manual ? 'open' : 'done')
+    assert.equal(board.agent(id).status, 'quota')
+    assert.equal(board.state().tasks.filter((t) => t.session === id).length, 1)
+  }
+})

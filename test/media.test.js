@@ -539,3 +539,61 @@ test('plain replies tolerate a changing usage meter but retain model, access and
     [rule, '> ' + s, rule, '\uee9c Neon Med │ work', 'Context █░░░░░░░░░ ' + n + '%'].join('\n')
   assert.ok(media.matchesAgyComposer(agy('', 40), agy(msg, 41), msg, 80))
 })
+
+test('reset requires the selected built-in and the exact editor, not a similarly named command', () => {
+  const rule = '─'.repeat(100)
+  const agy = [rule, '>', rule, '\uee9c model │ work', 'Context █░░░░░░░░░ 10%'].join('\n')
+  const after = agy
+    .replace('>', '> /clear')
+    .replace(
+      '\uee9c',
+      '> /clear  Clear conversation and start a new one\n\n  ↑/↓ Navigate · enter Select · tab Complete\n\uee9c',
+    )
+  assert.ok(media.matchesAgyCommand(agy, after, '/clear', 100))
+  assert.ok(!media.matchesAgyCommand(agy, after.replace('Clear conversation', 'Custom skill'), '/clear', 100))
+  const cc = [rule, '❯ ', rule, '  ? for shortcuts'].join('\n')
+  const hint =
+    '  ❯ /clear        Start a new session with empty context; loops carry over, and the old one stays in /resume'
+  const typed = cc.replace('❯ ', '❯ /clear')
+  assert.ok(media.matchesClaudeComposer(cc, hint + '\n' + typed, '/clear', 100))
+  for (const invalid of [
+    typed,
+    hint.replace('/clear', '/clear-history') + '\n' + typed,
+    hint + '\n' + typed.replace('/clear', '/clear now'),
+  ])
+    assert.ok(!media.matchesClaudeComposer(cc, invalid, '/clear', 100))
+  const codex = '› Ask Codex to do anything\n  gpt-5 default'
+  const editor = codex.replace('Ask Codex to do anything', '/clear')
+  const selected = '› /clear  clear the terminal and start a new chat\n\n'
+  assert.ok(media.matchesComposer(codex, selected + editor, '/clear'))
+  for (const next of [
+    editor,
+    selected.replace('clear the terminal', 'skill') + editor,
+    selected + editor.replace('/clear', '/clear more'),
+  ])
+    assert.ok(!media.matchesComposer(codex, next, '/clear'))
+})
+
+test('Codex scrolled compositor switches from enter/esc to esc alone after a verified paste', () => {
+  for (const prefix of ['', 'New activity · '])
+    for (const warning of ['', '   ⚠ 2 warnings · f2 to view']) {
+      const cue = '   ' + prefix + '↓ Back to bottom · esc'
+      const initial = [
+        cue,
+        '',
+        blank,
+        '',
+        footer,
+        '  ' + prefix + 'enter/esc latest · ? shortcuts' + warning,
+      ].join('\n')
+      const echo = [cue, '', '› 要发送的正文', '', footer, '  ' + prefix + 'esc latest' + warning].join('\n')
+      assert.ok(media.matchesComposer(initial, echo, '要发送的正文'))
+      for (const other of [
+        echo.replace('medium', 'high'),
+        echo.replace('正文', '正文和旧草稿'),
+        echo + '\n  needs confirmation',
+        echo.replace('esc latest', 'esc latest confirm'),
+      ])
+        assert.equal(media.matchesComposer(initial, other, '要发送的正文'), false)
+    }
+})

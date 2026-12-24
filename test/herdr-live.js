@@ -21,7 +21,7 @@ import { withViewer } from '../src/herdr-media.js'
 
 const call = promisify(execFile)
 const dir = mkdtempSync('/tmp/shepherd-')
-for (const folder of ['config', 'state', 'data', 'cache', 'run', 'codex', 'work'])
+for (const folder of ['config', 'state', 'data', 'cache', 'run', '.codex', 'work'])
   mkdirSync(join(dir, folder), { mode: 0o700 })
 const cwd = join(dir, 'work')
 const sid = 'shepherd' + randomBytes(4).toString('hex')
@@ -39,7 +39,7 @@ const env = {
   XDG_CACHE_HOME: dir + '/cache',
   XDG_RUNTIME_DIR: dir + '/run',
   HC_SESSION: sid,
-  CODEX_HOME: dir + '/codex',
+  CODEX_HOME: dir + '/.codex',
   HTTP_PROXY: 'http://127.0.0.1:1',
   HTTPS_PROXY: 'http://127.0.0.1:1',
   NO_PROXY: '127.0.0.1,localhost',
@@ -202,7 +202,7 @@ async function eventually(check) {
 try {
   const url = await listen(fixture)
   writeFileSync(
-    join(dir, 'codex/config.toml'),
+    join(dir, '.codex/config.toml'),
     `model="gpt-5"
 model_provider="fixture"
 check_for_update_on_startup=false
@@ -325,7 +325,10 @@ exec /bin/sh -c "$1"
         timeout: 25000,
       })
       .then((r) => r.json())
-  await page.locator('#syncText').filter({ hasText: '终端同步' }).waitFor({ state: 'attached' })
+  await page
+    .locator('#syncText')
+    .filter({ hasText: /同步中|原始消息/ })
+    .waitFor({ state: 'attached' })
   assert.equal(await page.locator('#slash').count(), 0)
   // Rename only the scratch terminal while the same conversation is open.
   await draft.fill('名称同步不应丢失草稿')
@@ -349,7 +352,7 @@ exec /bin/sh -c "$1"
   const models = page.locator('#modelButton')
   const permissionPanel = page.locator('#plusMenu')
   const openPermissions = async () => {
-    await click('添加附件或修改权限')
+    await click('更多会话操作')
     const response = responseFor('permissions')
     await click('会话权限')
     const result = await response
@@ -368,11 +371,12 @@ exec /bin/sh -c "$1"
   )
   for (const [name, title] of [
     ['Ask for approval', '按需确认'],
+    ['Full Access', '完全访问'],
     ['Read Only', '只读'],
   ]) {
     await permissionPanel.getByText(title, { exact: true }).click()
     const response = responseFor('permissions')
-    await click('确认切换')
+    await click(name === 'Full Access' ? '确认开启完全访问' : '确认切换')
     const result = await response
     assert.ok(result.ok, result.error)
     await permissionPanel.waitFor({ state: 'hidden' })
@@ -384,6 +388,42 @@ exec /bin/sh -c "$1"
   assert.equal(await draft.inputValue(), '权限切换时保留草稿')
   await draft.fill('')
   console.log('Codex permission change, ownership, reopen and read-only restoration passed')
+  // Open just the warning in the isolated CLI, then lose browser state.
+  // Reload/adoption must not press Enter. Explicit cancellation retains read-only.
+  await openPermissions()
+  const testRow = coreRows([await rpc('terminal.get', { terminal })])[0]
+  await withViewer(
+    socket,
+    new AbortController().signal,
+    testRow,
+    (t) => assert.equal(t.address, terminal),
+    async (write) => {
+      const view = async () => (await rpc('terminal.read', { terminal, lines: 0 })).text
+      assert.match(await view(), /› 4\. Read Only \(current\)/)
+      write('\x1b[A')
+      await eventually(async () => /› 3\. Full Access/.test(await view()))
+      write('\r')
+      await eventually(async () => (await view()).includes('Enable full access?'))
+    },
+  )
+  await page.reload()
+  await page.locator('#interaction').getByText('Codex 正在等待权限确认').waitFor()
+  assert.equal(await page.locator('#agentState').innerText(), '需要确认')
+  assert.ok(!(await page.locator('#chat').innerText()).includes('Enable full access?'))
+  await click('接管菜单')
+  await click('确认从其他页面接管')
+  await permissionPanel.getByText('确认开启完全访问').waitFor()
+  assert.equal((await (await post({}, 'screen')).json()).fullAccessPending, true)
+  await click('取消，保留原权限')
+  await permissionPanel.waitFor({ state: 'hidden' })
+  await openPermissions()
+  assert.equal(
+    await permissionPanel.locator('[aria-pressed=true]').getAttribute('data-permission'),
+    'Read Only',
+  )
+  await page.keyboard.press('Escape')
+  await permissionPanel.waitFor({ state: 'hidden' })
+  console.log('Centered full access dialog recovery, takeover and cancellation kept read-only')
   await draft.fill('/permissions')
   const openSlash = responseFor('permissions')
   await draft.press('Enter')
@@ -619,13 +659,21 @@ exec /bin/sh -c "$1"
   // queued input after Codex finishes handling a higher-priority message.
   await page.goto(base + '?view=agents')
   await page.locator('main .agentcard').filter({ hasText: 'Codex' }).first().click()
-  await page
-    .locator('#syncText')
-    .filter({ hasText: /终端同步|原始消息/ })
-    .waitFor({ state: 'attached' })
+  await page.locator('#syncText').filter({ hasText: '原始消息' }).waitFor({ state: 'attached' })
   const sendStep = async (key) => {
     await draft.fill(token + '-' + key)
-    await page.locator('#sendReply:enabled').waitFor()
+    await page
+      .locator('#sendReply:enabled')
+      .waitFor()
+      .catch(async (err) => {
+        console.log(
+          'send stage',
+          key,
+          await page.locator('#guidance').textContent(),
+          await page.locator('#feedback').textContent(),
+        )
+        throw err
+      })
     const sent = responseFor('reply')
     await draft.press('Enter')
     const answer = await sent
@@ -637,7 +685,7 @@ exec /bin/sh -c "$1"
   assert.ok(await page.locator('#steer').isHidden())
   await sendStep('queue')
   await page
-    .locator('#chat .chat-queued')
+    .locator('#controlReceipt.chat-queued')
     .filter({ hasText: token + '-queue' })
     .waitFor()
   assert.deepEqual(deliveries, ['busy'])
@@ -653,6 +701,44 @@ exec /bin/sh -c "$1"
   assert.deepEqual(deliveries, ['busy', 'steer', 'queue'])
   await hc('wait', terminal, '--timeout', '15')
   console.log('Native queue, priority delivery and automatic dequeue verified')
+  // The preserved draft still belongs to the queued turn. Start a fresh
+  // input only after the UI has observed the end of that turn.
+  await click('刷新会话')
+  await page
+    .locator('main #agentState')
+    .filter({ hasText: /空闲|未读/ })
+    .waitFor()
+  await draft.fill('')
+  await sendStep('busy')
+  const stop = page.getByRole('button', { name: '停止生成', exact: true })
+  await stop.waitFor()
+  await draft.fill('这条留在网页')
+  const interrupted = responseFor('interrupt')
+  await stop.click()
+  const stoppedTurn = await interrupted
+  assert.ok(stoppedTurn.ok, stoppedTurn.error)
+  await stop.waitFor({ state: 'hidden' })
+  await eventually(async () => (await (await post({}, 'screen')).json()).status === 'idle')
+  assert.equal(await draft.inputValue(), '这条留在网页')
+  console.log('Native interrupt returned the same Codex window to idle with the web draft intact')
+  await click('刷新会话')
+  await click('更多会话操作')
+  await click('新对话')
+  const cleared = responseFor('reply')
+  await click('确认开始新对话')
+  const reset = await cleared
+  assert.equal(reset.command, '/clear', reset.error)
+  assert.equal(await draft.inputValue(), '这条留在网页')
+  await eventually(async () => {
+    const current = await (await post({}, 'screen')).json()
+    return (
+      current.canReset &&
+      !current.text.includes(token) &&
+      !current.text.includes('Shepherd integration check')
+    )
+  })
+  assert.equal((await get()).agents.find((a) => a.id === id).project, '测试&网关')
+  console.log('Native in-place /clear removed prior Codex turns, kept terminal, label and browser draft')
   await click('返回列表')
   await page.locator('main .agentcard').first().waitFor()
   await testAgy({ dir, cwd, hc, remote, page, base, token })

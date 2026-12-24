@@ -1,3 +1,4 @@
+import { basename } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { check, InputError } from './board.js'
@@ -40,6 +41,8 @@ export function paneIndex(value, machine) {
           valid
             ? {
                 pane: key(block.id),
+                spaceName: validName(space.name) ? space.name.trim() : undefined,
+                tabName: validName(tab.name) ? tab.name.trim() : undefined,
                 tab: key(tab.id),
                 space: key(space.id),
                 title: typeof block.title === 'string' && validName(block.title) ? block.title.trim() : '',
@@ -88,9 +91,25 @@ export function sessionManager({
         .finally(() => loading.delete(m))
     }
   }
-  function title(row) {
+  function matched(row) {
     const block = cache.get(machineOf(row.address))?.panes.get(row.address)
-    return block && block.space === row.spaceId && block.tab === row.tabId ? block.title : ''
+    if (block && block.space === row.spaceId && block.tab === row.tabId) return block
+  }
+  function title(row) {
+    return matched(row)?.title || ''
+  }
+  function project(row, fallback) {
+    const block = matched(row)
+    // An empty space name makes Herdr's "where" follow the selected tab's
+    // transient cwd. Don't apply it to every sibling in that space.
+    if (block?.spaceName === '') {
+      if (block.tabName) return block.tabName
+      if (fallback === '主目录' && row.location?.project && row.location.project === basename(row.cwd || ''))
+        return row.location.project
+      return fallback
+    }
+    if (!block && !row.remote) return fallback
+    return block?.spaceName || row.location?.project || fallback
   }
   function identity(session, row) {
     const binding = rowFor(session)
@@ -224,5 +243,5 @@ export function sessionManager({
       throw new InputError('未能确认' + (rename ? '重命名' : '删除') + '结果，请先在 Herdr 核对。', 502)
     })
   }
-  return { prepare, apply, sync, title }
+  return { prepare, apply, sync, title, project }
 }

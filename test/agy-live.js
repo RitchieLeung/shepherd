@@ -4,6 +4,7 @@
 import { constants, copyFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
+import { agyForm, foldedCommand } from './agy-prompt.js'
 
 export async function testAgy({ dir, cwd, hc, remote, page, base, token }) {
   const app = join(dir, 'agy')
@@ -12,6 +13,25 @@ export async function testAgy({ dir, cwd, hc, remote, page, base, token }) {
   writeFileSync(
     fixture,
     String.raw`
+ // Exercise a separate native SQLite record, never derive chat from the PTY.
+ const fs=require('fs'),{DatabaseSync}=require('node:sqlite')
+ const home=__dirname+'/.gemini/antigravity-cli/'
+ for (const d of ['presence','conversations'])fs.mkdirSync(home+d,{recursive:true})
+ const id=require('crypto').randomUUID()
+ const lock=fs.openSync(home+'presence/'+id+'.lock','w')
+ const db=new DatabaseSync(home+'conversations/'+id+'.db')
+ db.exec('CREATE TABLE trajectory_meta(cascade_id text);CREATE TABLE steps(idx integer primary key,step_type integer,status integer,step_payload blob,step_format integer)')
+ db.prepare('INSERT INTO trajectory_meta VALUES(?)').run(id)
+ const add=(k,text)=>{
+   const number=n=>n<128?[n]:[128+(n%128),...number(n>>7)]
+   const field=(key,bytes)=>[...number(8*key+2),...number(bytes.length),...bytes]
+   const blob=Buffer.from([8,k,32,3,...field(k===14?19:20,field(k===14?2:1,Buffer.from(text)))])
+   db.prepare('INSERT INTO steps(step_type,status,step_payload,step_format) VALUES(?,3,?,0)').run(k,blob)
+ }
+ db.exec('begin')
+ for(let i=1;i<=420;i++){add(14,'问题 '+i+'。');add(15,'已答复 '+i+'。')}
+ db.exec('commit')
+ let lastPublished
  const tty=process.stdout, input=process.stdin
  input.setRawMode(true)
  input.setEncoding('utf8')
@@ -23,9 +43,9 @@ export async function testAgy({ dir, cwd, hc, remote, page, base, token }) {
  let effort=1, receipt=''
  const marker=__dirname+'/prompt'
  let blocked=0
- let survey=false
+ let survey=false, generating=false
  let mode='Auto'
- const footer=()=> '\uee9c '+options[model].replace('Gemini ','')+' '+['Low','Med','High','XHigh'][effort]+' | '+mode+' │ work │ Idle'
+ const footer=()=> '\uee9c '+options[model].replace('Gemini ','')+' '+['Low','Med','High','XHigh'][effort]+' | '+mode+' │ work │ '+(generating?'Working':'Idle')
  require('fs').watchFile(__dirname+'/survey',{interval:60},s=>{
    if(!s.size)return
    survey=s.size
@@ -33,7 +53,19 @@ export async function testAgy({ dir, cwd, hc, remote, page, base, token }) {
     ' [1] Good  [2] Fine  [3] Bad  [0] Skip','',footer(),'Context ██░░░░░░░░ 22% │ Usage ███████░░░ 72%']
    tty.write('\x1b[2J\x1b[H'+lines.join('\r\n'))
  })
+ const form = ${agyForm}
+ let question=1
+ const folded = ${foldedCommand}
+ let expanded=false
  const showRequest=()=>{
+   if(blocked===5){
+     tty.write('\x1b[2J\x1b[H'+form(question,focus).replaceAll('\n','\r\n'))
+     return
+   }
+   if(blocked>=3){
+     tty.write('\x1b[2J\x1b[H'+folded(focus,expanded).replaceAll('\n','\r\n'))
+     return
+   }
    const entries=['Yes, allow tool call',"Yes, and always allow tool 'example/read' in this conversation",'No, deny tool call']
    const lines=['MCP',rule,'','example/read','','Allow calling this tool?',
      ...entries.map((item,i)=>(focus===i?'> ':'  ')+(i+1)+'. '+item),'','  ↑/↓ Navigate · tab Amend','esc to cancel']
@@ -42,12 +74,13 @@ export async function testAgy({ dir, cwd, hc, remote, page, base, token }) {
  require('fs').watchFile(marker,{interval:60},s=>{
    if(!s.size)return
    blocked=s.size
-   focus=blocked===1?0:2
+   focus=blocked===1||blocked===5?0:2
    showRequest()
    report('blocked')
  })
  const paint=()=>{
-   const lines=['AGY ready '+round]
+   const lines=generating?['One long and unique row of the generated reply','Second row continuing the partial reply','Newest available paragraph']:['AGY ready '+round]
+   if(lines.at(-1)!==lastPublished){lastPublished=lines.at(-1);add(15,lastPublished)}
    if(receipt)lines.push('> /effort','  ⎿  '+receipt,'')
    if(compacted)lines.push('> /compact','','─'.repeat(12)+' Conversation compacted '+'─'.repeat(12),
      '  674 steps summarized · context 332.3k → ~23.5k (3.4k summary) · took 31s')
@@ -65,11 +98,30 @@ export async function testAgy({ dir, cwd, hc, remote, page, base, token }) {
    tty.write('\x1b[2J\x1b[H'+lines.join('\r\n'))
  }
  tty.write('\x1b[?2004h')
+ require('fs').watchFile(__dirname+'/viewport',{interval:60},s=>{
+   if(s.size===1){
+     tty.write('\x1b[2J\x1b[H'+['> Earlier question','● Earlier answer',rule,'>',rule,footer(),'Context ██░░░░░░░░ 20%'].join('\r\n'))
+   } else if(s.size===2)paint()
+   else if(s.size===3 && generating)tty.write('\x1b[2J\x1b[H'+['Earlier viewport','One long and unique row of the generated reply','Second row continuing the partial reply',rule,'>',rule,footer(),'Context ██░░░░░░░░ 20%'].join('\r\n'))
+ })
  for(let i=1;i<=420;i++)tty.write('> 问题 '+i+'。\r\n● 已答复 '+i+'。\r\n')
  tty.write('\r\n'.repeat(tty.rows))
  paint()
  report('done')
+ require('fs').watchFile(__dirname+'/generate',{interval:60},s=>{
+   if(!s.size)return
+   generating=true
+   paint()
+   report('working')
+ })
  input.on('data',chunk=>{
+   if(generating){
+     if(chunk!=='\x03')process.exit(23)
+     generating=false
+     paint()
+     report('idle')
+     return
+   }
    if(survey){
      if(chunk!=='0')process.exit(20)
      // No separate newline. A paste before the new editor appears is also an error.
@@ -77,10 +129,28 @@ export async function testAgy({ dir, cwd, hc, remote, page, base, token }) {
      return
    }
    if(blocked){
+     if(blocked===5){
+       if(chunk==='\x1b[C' && question===1)question=2
+       else if(chunk==='\x1b[D' && question===2)question=1
+       else if(chunk==='\x1b[B' && focus===0)focus=1
+       else if(chunk==='\r' && focus===1 && question===1){question=2;focus=0}
+       else if(chunk==='\r' && focus===0 && question===2){
+         blocked=0; report('working')
+         setTimeout(()=>{paint();report('done')},800)
+         return
+       }else process.exit(24)
+       showRequest()
+       return
+     }
+     if(blocked===4 && chunk==='\x07' && !expanded){
+       expanded=true
+       showRequest()
+       return
+     }
      if(/^(?:\x1b\[[AB])+$/.test(chunk)){
        for(let i=2;i<chunk.length;i+=3)focus+=chunk[i]==='A'?-1:1
        showRequest()
-     }else if(chunk==='\r' && focus===(blocked===1?2:0)){
+     }else if(chunk==='\r' && focus===(blocked===1?2:blocked===3?3:0) && (blocked!==4||expanded)){
        blocked=0; report('working')
        setTimeout(()=>{paint();report('done')},800)
      }else process.exit(19)
@@ -177,18 +247,30 @@ export async function testAgy({ dir, cwd, hc, remote, page, base, token }) {
   await chat.getByText('AGY ready 0', { exact: false }).first().waitFor()
   const reply = page.locator('[name=reply]')
   await reply.fill('继续查看历史')
+  const original = await chat.innerHTML()
+  writeFileSync(join(dir, 'viewport'), 'x')
+  await page.waitForFunction(() => document.getElementById('screen').textContent.includes('Earlier answer'))
+  assert.equal(await chat.innerHTML(), original)
+  assert.equal(await reply.inputValue(), '继续查看历史')
+  writeFileSync(join(dir, 'viewport'), 'xx')
+  await page.waitForFunction(() => document.getElementById('screen').textContent.includes('AGY ready 0'))
+  assert.equal(await chat.innerHTML(), original)
+  console.log('AGY test PTY: scrolling the terminal leaves the chat and draft alone')
   const earlier = page.getByRole('button', { name: '加载更早的消息' })
-  for (const prompt of [420, 180, 1]) {
+  for (const prompt of [342, 302, 262, 222, 182, 142, 102, 62, 22, 1]) {
     await earlier.click()
     await chat.getByText('问题 ' + prompt + '。', { exact: true }).waitFor()
     assert.ok(await reply.isHidden())
   }
   assert.equal(await chat.locator('.chat-user').count(), 420)
-  await page.getByRole('button', { name: '回到最新', exact: true }).click()
+  await page.locator('#feed').evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+  })
+  await page.locator('#historyBar').waitFor({ state: 'hidden' })
   await page.getByRole('button', { name: '标为已读' }).waitFor()
   assert.equal(await reply.inputValue(), '继续查看历史')
   await reply.fill('')
-  console.log('AGY test PTY: 420 turns in three reads, draft and unread preserved')
+  console.log('AGY test PTY: 420 turns from native pages, draft and unread preserved')
   assert.equal(await page.locator('#slash').count(), 0)
   await page.locator('#moreButton').waitFor()
   await reply.fill('保留我的草稿')
@@ -215,7 +297,7 @@ export async function testAgy({ dir, cwd, hc, remote, page, base, token }) {
   await reply.press('Enter')
   await menu.locator('[data-choice="high"]').click()
   await page.locator('#modelButton').filter({ hasText: 'Neon High' }).waitFor()
-  await chat.locator('.chat-effort').filter({ hasText: '思考强度 · 高 (high)' }).waitFor()
+  await page.locator('#controlReceipt.chat-effort').filter({ hasText: '思考强度 · 高 (high)' }).waitFor()
   // Previously visible turns can remain on screen when the PTY is redrawn.
   assert.equal(await chat.locator('.chat-user').filter({ hasText: '/effort' }).count(), 0)
   await page.getByRole('button', { name: '标为已读' }).waitFor()
@@ -310,6 +392,14 @@ export async function testAgy({ dir, cwd, hc, remote, page, base, token }) {
   await convert.click()
   await page.locator('.file-chip').getByText('消息.txt').waitFor()
   await page.getByRole('button', { name: '移除文件 消息.txt' }).click()
+  const latestChat = await chat.innerHTML()
+  writeFileSync(join(dir, 'viewport'), 'x')
+  await page.waitForFunction(() => document.getElementById('screen').textContent.includes('Earlier answer'))
+  assert.equal(await chat.innerHTML(), latestChat)
+  // The verified writer did not change. A viewport-only scroll must
+  // preserve both the conversation and permission to submit the draft.
+  assert.ok(await page.locator('#sendReply').isEnabled())
+  assert.ok(await page.locator('#accept').isHidden())
   await reply.fill(
     JSON.stringify(
       Array.from({ length: 25 }, (_, i) => '测试 ' + i),
@@ -321,12 +411,12 @@ export async function testAgy({ dir, cwd, hc, remote, page, base, token }) {
   assert.ok(receipt.started, receipt.error)
   await chat.getByText('AGY ready 3', { exact: false }).first().waitFor()
   await page.getByRole('button', { name: '标为已读' }).waitFor()
-  console.log('AGY test PTY: overflow stays local, text attachment offered, 27-line JSON sent intact once')
+  console.log('AGY test PTY: overflow stays local, 27-line JSON sent once while terminal shows history')
   await reply.fill('先不发这条消息')
   await page.locator('#contextButton').click()
   await page.getByRole('button', { name: '压缩上下文' }).click()
   await page.locator('#contextButton').filter({ hasText: '7%' }).waitFor()
-  const compact = chat.locator('.chat-compacted')
+  const compact = page.locator('#controlReceipt.chat-compacted')
   assert.match(await compact.innerText(), /上下文已压缩 · 31 秒/)
   assert.match(await compact.innerText(), /332.3k → 约 23.5k/)
   assert.doesNotMatch(await chat.innerText(), /\/compact|Conversation compacted|steps summarized/)
@@ -335,13 +425,22 @@ export async function testAgy({ dir, cwd, hc, remote, page, base, token }) {
   console.log('AGY test PTY: verified native compact editor, returned usage and retained draft')
   await page.getByRole('button', { name: '标为已读' }).click()
   await page.locator('main #agentState').filter({ hasText: '空闲' }).waitFor()
-  for (const [i, decision] of ['拒绝', '允许'].entries()) {
+  for (const [i, decision] of ['拒绝', '允许', '拒绝', '允许'].entries()) {
     await reply.fill('保留确认前的草稿')
     writeFileSync(join(dir, 'prompt'), 'x'.repeat(i + 1))
-    await page.locator('#interaction').getByText('example/read').waitFor()
+    if (i < 2) await page.locator('#interaction').getByText('example/read').waitFor()
+    else {
+      const prompt = page.locator('#interaction')
+      await prompt.getByText('命令已隐藏 2 行。', { exact: false }).waitFor()
+      assert.equal(await prompt.locator('[data-answer="0"]').count(), 0)
+      if (i === 3) {
+        await prompt.getByText('展开命令').click()
+        await prompt.getByText('cat "$ROOT/report.txt"', { exact: false }).waitFor()
+      }
+    }
     await page.locator('.linked summary').filter({ hasText: '关联待办' }).waitFor()
     assert.ok(await reply.isHidden())
-    await page.getByRole('button', { name: i === 0 ? '拒绝本次' : '仅允许本次' }).click()
+    await page.getByRole('button', { name: decision === '拒绝' ? '拒绝本次' : '仅允许本次' }).click()
     const answered = page.waitForResponse(
       (r) => r.url() === base + 'api/action' && r.request().postDataJSON().op === 'interact',
     )
@@ -358,7 +457,55 @@ export async function testAgy({ dir, cwd, hc, remote, page, base, token }) {
   console.log(
     'AGY test PTY: verified one-shot deny and allow, receipt, reminder closure and draft preservation',
   )
+  const formCard = page.locator('#interaction')
+  writeFileSync(join(dir, 'prompt'), 'xxxxx')
+  await formCard.getByText('Antigravity 提问 · 1 / 2').waitFor()
+  await formCard.getByText('下一题').click()
+  await formCard.getByText('上一题').click()
+  await formCard.getByText('仅准备 MR', { exact: false }).click()
+  await formCard.getByText('确认本题').click()
+  await formCard.getByText('Antigravity 提问 · 2 / 2').waitFor()
+  await page.locator('.linked summary').filter({ hasText: '关联待办' }).waitFor()
+  await formCard.getByText('只在本地验证').click()
+  await formCard.getByText('确认本题').click()
+  await reply.waitFor()
+  assert.equal(await reply.inputValue(), '保留确认前的草稿')
+  await page.locator('.linked').waitFor({ state: 'hidden' })
+  await page.getByRole('button', { name: '标为已读' }).click()
+  await page.locator('main #agentState').filter({ hasText: '空闲' }).waitFor()
+  console.log('AGY test PTY: paged questions, navigation, two answers, reminder and draft')
   await reply.fill('')
+  writeFileSync(join(dir, 'generate'), 'x')
+  const stop = page.getByRole('button', { name: '停止生成', exact: true })
+  await stop.waitFor()
+  await reply.fill('网页草稿')
+  await chat.getByText('Newest available paragraph', { exact: false }).waitFor()
+  const running = await chat.innerHTML()
+  writeFileSync(join(dir, 'viewport'), 'xxx')
+  await page.waitForFunction(() => document.getElementById('screen').textContent.includes('Earlier viewport'))
+  assert.equal(await chat.innerHTML(), running)
+  assert.equal(await reply.inputValue(), '网页草稿')
+  writeFileSync(join(dir, 'viewport'), 'xx')
+  await page.waitForFunction(() =>
+    document.getElementById('screen').textContent.includes('Newest available paragraph'),
+  )
+  console.log('AGY test PTY: working scroll preserves newest output and draft')
+  const stopped = page.waitForResponse(
+    (r) => r.url() === base + 'api/action' && r.request().postDataJSON().op === 'interrupt',
+  )
+  await stop.click()
+  const outcome = await (await stopped).json()
+  assert.ok(outcome.ok, outcome.error)
+  const idle = JSON.parse(await hc('wait', t.address, '--timeout', '5'))
+  assert.equal(idle.status, 'idle')
+  // An interrupted turn can still have output to review.
+  await page.locator('main #agentState').filter({ hasText: '未读' }).waitFor()
+  await page.getByRole('button', { name: '标为已读' }).click()
+  await page.locator('main #agentState').filter({ hasText: '空闲' }).waitFor()
+  assert.ok(await stop.isHidden())
+  assert.equal(await reply.inputValue(), '网页草稿')
+  await reply.fill('')
+  console.log('AGY test PTY: single Ctrl+C with draft preserved')
   await askRating(3)
   await reply.fill('不能覆盖原生草稿')
   const denied = page.waitForResponse(

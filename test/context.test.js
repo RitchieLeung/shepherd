@@ -1,6 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { contextPercent, contextReader } from '../src/herdr-context.js'
+import { pending, liveQuestion } from './codex-question.js'
+import { agyForm } from './agy-prompt.js'
+import { ask } from './claude-question.js'
 const rule = '─'.repeat(80)
 const codex = (status) =>
   [
@@ -149,3 +152,70 @@ test('live chat can update the idle overview immediately, including compaction a
   assert.deepEqual(await read(), { a: 0, b: 18 })
   assert.equal(seen.length, 4)
 })
+
+for (const [agent, text] of [
+  ['Codex', pending],
+  ['Antigravity', agyForm()],
+  ['Claude Code', ask],
+]) {
+  test(
+    agent + ' pending question is visible without opening the conversation, deduplicates and clears',
+    async () => {
+      const row = {
+        ...fake().a,
+        agent,
+        report: agent,
+        agent_status: agent === 'Codex' ? 'working' : 'blocked',
+        reportKind: agent === 'Claude Code' ? 'question' : undefined,
+      }
+      const routes = new Map([['q', row]])
+      let now = 5000,
+        body = text
+      const reader = contextReader({
+        routes: () => routes,
+        screen: async () => ({ complete: body !== null, text: body }),
+        list: async () => [row],
+        clock: () => now,
+      })
+      function state() {
+        const snapshot = { agents: [{ id: 'q', project: 'client', name: agent }], notices: [] }
+        reader.present(snapshot)
+        return snapshot
+      }
+      await reader.watch()
+      const result = state()
+      assert.equal(result.agents[0].pendingQuestion, true)
+      assert.equal(result.notices.length, 1)
+      assert.equal(result.notices[0].session, 'q')
+      assert.ok(!JSON.stringify(result).includes(text))
+      reader.markRead()
+      now += 5000
+      body = null
+      await reader.watch()
+      assert.equal(state().notices[0].id, result.notices[0].id)
+      now += 5000
+      body = agent === 'Codex' ? liveQuestion : text
+      await reader.watch()
+      const opened = state()
+      assert.equal(opened.notices[0].id, result.notices[0].id)
+      assert.equal(opened.notices[0].seen, true)
+      assert.equal(opened.agents[0].pendingQuestion, true)
+      now += 5000
+      body = 'quoted question example\n' + text + '\nordinary output'
+      await reader.watch()
+      assert.equal(state().notices.length, 0)
+      assert.equal(state().agents[0].pendingQuestion, undefined)
+      reader.record('q', row, 12, true)
+      assert.equal(state().notices.length, 1)
+      body = null
+      for (let i = 0; i < 4; i++) {
+        now += 5000
+        await reader.watch()
+      }
+      assert.equal(state().notices.length, 0)
+      reader.record('q', row, 12, true)
+      row.completion_seq++
+      assert.equal(state().notices.length, 0)
+    },
+  )
+}
