@@ -1,7 +1,7 @@
 {
-  "name": "dsh-plugin-shepherd",
-  "version": "0.9.4",
-  "description": "Shepherd 牧羊人 · 在桌面和手机上管理 Codex、Antigravity 和 Claude Code 会话与待办",
+  "name": "dsh-plugin-shepherd-live",
+  "version": "0.2.7",
+  "description": "Shepherd Live 牧羊人 · 通过 Herdr Core 在 DSH Web 管理 Codex、Antigravity 和 Claude Code 会话",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
@@ -11,22 +11,22 @@
   "bugs": "https://github.com/RitchieLeung/shepherd/issues",
   "private": true,
   "type": "module",
-  "main": "./src/plugin.js",
+  "main": "./src/host.js",
   "exports": {
-    ".": "./src/plugin.js",
+    ".": "./src/host.js",
+    "./client": "./src/client.js",
     "./package.json": "./package.json",
-    "./cordis.patch.yml": "./cordis.patch.yml",
-    "./client": "./src/client.js"
+    "./cordis.patch.yml": "./cordis.patch.yml"
   },
   "files": [
     "src",
     "public",
-    "docs",
     "cordis.patch.yml",
-    "README.md",
-    "LICENSE",
-    "shepherd"
+    "docs/guide.md"
   ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml",
@@ -37,24 +37,14 @@
       "immediately": true
     }
   },
-  "engines": {
-    "node": ">=24"
-  },
-  "scripts": {
-    "start": "node src/server.js",
-    "test": "node --test test/*.test.js",
-    "test:browser": "node test/browser.js && node test/session-browser.js && node test/dashboard-browser.js && node test/manage-browser.js && node test/control-browser.js",
-    "test:host": "node test/host.js",
-    "capture": "node src/capture.js",
-    "test:herdr": "node test/herdr-live.js",
-    "start:herdr": "node src/server.js --herdr",
-    "start:control": "node src/server.js --control",
-    "pair": "node src/server.js --pair"
+  "dependencies": {
+    "@xterm/addon-unicode11": "0.9.0",
+    "@xterm/xterm": "6.0.0",
+    "lucide-static": "^0.468.0",
+    "markdown-it": "^15.1.0"
   },
   "devDependencies": {
-    "playwright": "1.65.0"
-  },
-  "bin": {
-    "shepherd": "./shepherd"
+    "playwright": "^1.65.0",
+    "prettier": "^3.10.3"
   }
 }

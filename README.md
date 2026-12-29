@@ -1,26 +1,26 @@
-# <img src="public/logo.svg" width="36" alt=""> Shepherd 牧羊人
+# <img src="public/logo.svg" width="36" alt=""> Shepherd Live 牧羊人
 
-Shepherd 是一个独立运行的 Web 工作台，帮你同时跟进 **Codex、Antigravity 和 Claude Code**。一眼看清谁在等你确认、哪些结果还没看。接入 Herdr 后还能在手机上继续对话。
+在手机或电脑上管理本机和远端的 **Codex、Antigravity 和 Claude Code**。从 DSH Web 的「牧羊人 Live」查看哪些会话在等你，读历史消息、发附件，或直接处理 CLI 弹出的选项。
 
-![独立服务的演示空间，显示工作简报、等待确认的问题和待核对的结果](docs/standalone.png)
+Live 连接你自己的 Herdr Core，复用已有会话。对话优先读取各家 CLI 的原生记录，交互菜单保留终端原文和高亮。输入会直接作用于真实终端，仅向可信的 DSH 所有者开放。
 
-## 快速开始
+## 安装
 
-只需 **Node.js 24+**。macOS 和 Linux 可直接在源码目录启动，运行时无需安装依赖。
+准备好 DSH Web、Node.js 24 和运行中的 Herdr Core。读取历史消息需要会话所在机器有 Python 3。新建、重命名和关闭窗格还需要运行中的 Herdr Desktop 和 `~/.local/bin/herdr-app`。
 
 ```sh
 git clone https://github.com/RitchieLeung/shepherd.git
 cd shepherd
-./shepherd start
+npm ci
+npm pack
 ```
 
-打开终端打印的地址，输入一次性配对码。用 `./shepherd status` 检查连接，`./shepherd pair` 添加设备，`./shepherd stop` 停止服务。
+1. 在 DSH Web 的 profile 目录中，用该 profile 的包管理器安装生成的插件包，例如 `pnpm add /absolute/path/dsh-plugin-shepherd-live-0.2.7.tgz`。
+2. 在 profile 的 `package.json` 中，将 `dsh-plugin-shepherd-live` 加入 `dsh.profile.bundles` 数组。包已包含 Cordis 补丁，只需注册一次。
+3. 确认 DSH 可以访问 Herdr Core 的 socket。默认路径为 `~/.local/state/herdr-core/default/default.sock`，可用 `HC_SOCKET` 指定其他路径。重载 DSH Web 后，从侧栏打开「牧羊人 Live」。
 
-**还没有 Herdr？** 配对后在「全部 Agent」点「安装 Herdr Core」。[确认后才会下载并启动](docs/control.md#首次连接-herdr)。也可以先用待办，或用 `./shepherd start --local` 打开[演示空间](http://127.0.0.1:4317/shepherd/demo/)。
+## 从旧版切换
 
-**手机远程访问**默认关闭。可自行配置 [Tailscale Serve 或 Cloudflare Tunnel](docs/control.md#手机访问)，使用自己的私网地址或域名。牧羊人不提供中继。
+主分支已切换到 Live。旧插件 `dsh-plugin-shepherd` 和 Live 的待办、事件各自保存，切换前请备份旧数据库。确认 Live 可用后，从 DSH 的插件列表和依赖中移除旧包。需要独立启动命令和配对码的用户可继续使用[旧版代码与说明](https://github.com/RitchieLeung/shepherd/tree/23588678687f6a296631ba11bc17718f00ac6394)。
 
-- [独立控制台](docs/control.md) · [查看和回复会话](docs/sessions.md)
-- [本地使用指南](docs/standalone.md) · [只读同步](docs/standalone.md#接入-herdr) · [可选的 DSH 集成](docs/dsh.md)
-
-[开发与测试](docs/development.md) · [下载最新版](https://github.com/RitchieLeung/shepherd/releases/latest) · [MITNC-1.0 许可证](LICENSE)
+[使用指南与测试](docs/guide.md) · [MITNC-1.0 许可证](LICENSE)

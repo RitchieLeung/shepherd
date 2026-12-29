@@ -2,32 +2,144 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
-    <meta name="theme-color" content="#ffffff" />
-    <title>Shepherd 牧羊人</title>
-    <link rel="icon" href="logo.svg" />
-    <link rel="stylesheet" href="style.css" />
-    <script type="module" src="app.js"></script>
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <title>牧羊人 Live</title>
+    <link rel="stylesheet" href="terminal.css" />
+    <link rel="stylesheet" href="ui.css" />
+    <script type="module" src="live.js"></script>
   </head>
   <body>
-    <aside id="sidebar">
-      <a href="./" class="brand"><img src="logo.svg" alt="">Shepherd</a>
-      <nav aria-label="工作台"></nav>
-      <div class="sidehead"><span>我的 Agent</span><span id="agentCount"></span></div>
-      <div class="sideagents" role="region" aria-label="我的 Agent"></div>
-      <div class="sidefoot"></div>
+    <aside>
+      <header>
+        <span class="logo"></span><strong>Shepherd <b>Live</b></strong>
+      </header>
+      <div id="pages"></div>
+      <div id="count">我的 Agent</div>
+      <nav id="sessions"></nav>
+      <button class="settings" data-icon="settings" aria-label="偏好设置">偏好设置</button>
     </aside>
-    <div id="shell">
-      <header id="header"></header>
-      <main id="main" tabindex="-1">
-        <div id="content"><div class="loading">正在载入工作台…</div></div>
-        <section id="sessionPage" aria-labelledby="sessionTitle" hidden></section>
-      </main>
-      <nav id="bottom" aria-label="手机导航"></nav>
-    </div>
-    <div id="sessionMenu" role="menu" aria-label="会话操作" hidden></div>
-    <dialog id="dialog" aria-labelledby="modalTitle"></dialog>
-    <div id="offline" role="alert" hidden></div>
+    <main id="board">
+      <header>
+        <button class="collapse" data-icon="panel-left" aria-label="收起侧栏"></button
+        ><span class="crumb">工作台</span><i class="crumb" data-icon="chevron-right"></i
+        ><span id="crumb"></span> <span class="grow"></span
+        ><button id="search" data-icon="search" aria-label="搜索会话"></button
+        ><button class="settings" data-icon="settings" aria-label="偏好设置"></button>
+      </header>
+      <div class="scroll">
+        <div class="page">
+          <div class="row">
+            <h1></h1>
+            <span id="total" class="badge"></span><span class="grow"></span
+            ><button id="reload" data-icon="refresh-cw" aria-label="刷新">刷新</button
+            ><button class="primary" id="create" data-icon="plus">新建会话</button>
+          </div>
+          <div id="connection">正在连接 Herdr Core…</div>
+          <label class="search" hidden data-icon="search"
+            ><input id="query" type="search" placeholder="搜索会话、Agent 或待办" aria-label="搜索会话"
+          /></label>
+          <div id="groups"></div>
+        </div>
+      </div>
+      <nav id="bottom"></nav>
+    </main>
+    <main id="detail" hidden>
+      <header>
+        <button id="back" aria-label="返回会话列表" data-icon="chevron-left"></button> <span id="app"></span>
+        <div class="identity"><strong id="name"></strong><small id="meta"></small></div>
+        <div id="state"></div>
+        <button id="find" aria-label="搜索对话" data-icon="search"></button
+        ><button id="more" data-icon="ellipsis" aria-label="会话操作"></button>
+      </header>
+      <div class="bar">
+        <div class="switch">
+          <button id="read" aria-pressed="true">对话</button
+          ><button id="raw" aria-pressed="false">终端</button>
+        </div>
+        <button id="control" hidden disabled>接管输入</button>
+        <button id="fit" hidden title="调整共享终端尺寸，桌面也会变化">适配</button>
+        <button id="history" data-icon="history" aria-label="加载更早的消息"></button>
+        <button id="refresh" data-icon="refresh-cw" aria-label="刷新会话"></button>
+      </div>
+      <div id="finder" class="row" hidden>
+        <input type="search" placeholder="搜索已加载的消息" /><span></span
+        ><button data-icon="arrow-up" aria-label="上一条"></button
+        ><button data-icon="arrow-down" aria-label="下一条"></button
+        ><button data-icon="x" aria-label="关闭搜索"></button>
+      </div>
+      <section id="stage">
+        <div id="viewport"><div id="terminal"></div></div>
+        <div id="reader"></div>
+        <div id="empty">正在连接…</div>
+        <button id="tail" hidden data-icon="arrow-down" aria-label="回到最新"></button>
+      </section>
+      <div id="network" role="status" hidden>连接中断，正在重连。草稿已保留，不会自动发送。</div>
+      <div id="notice" role="status" hidden></div>
+      <footer hidden>
+        <div id="related"></div>
+        <div id="actions" class="row">
+          <button id="seen" data-icon="check">标为已读</button
+          ><button id="todo" data-icon="plus">记为待办</button><span class="grow"></span
+          ><span id="activity" role="status" hidden></span
+          ><button id="keysToggle" data-icon="keyboard" aria-label="终端按键"></button>
+        </div>
+        <section id="ask" aria-labelledby="promptTitle" hidden>
+          <div class="row promptHead">
+            <span id="promptTitle" role="status"></span>
+            <span class="grow"></span>
+            <button id="dismissPrompt" hidden title="仅收起面板，不向终端发送按键">收起</button>
+            <small id="mouseHint" hidden>可直接点选</small>
+          </div>
+          <div id="promptScreen" tabindex="0" aria-label="当前终端提示"></div>
+          <div id="promptBar" class="row">
+            <button id="moreKeys" aria-expanded="false" aria-controls="extras">更多按键</button>
+          </div>
+          <div id="extras" hidden>
+            <div id="extraKeys"></div>
+            <div class="row">
+              <input
+                id="answer"
+                aria-label="向终端输入文字"
+                autocomplete="off"
+                maxlength="4096"
+                placeholder="输入文字，回车单独操作"
+              />
+              <button id="typeAnswer">写入终端</button>
+            </div>
+          </div>
+        </section>
+        <div id="keys" hidden></div>
+        <div id="compose">
+          <div id="hints" hidden></div>
+          <div id="previews"></div>
+          <textarea
+            rows="1"
+            id="draft"
+            placeholder="输入消息"
+            aria-label="输入消息"
+            maxlength="24000"
+            enterkeyhint="send"
+          ></textarea>
+          <div class="row">
+            <button id="add" aria-label="更多会话操作" data-icon="plus"></button>
+            <input id="file" type="file" multiple hidden />
+            <button id="model" aria-label="切换模型"><span></span><i data-icon="chevron-down"></i></button>
+            <span class="grow"></span><small id="hint">Enter 发送 · Shift + Enter 换行</small>
+            <button id="context" aria-label="上下文用量"></button>
+            <button
+              id="interrupt"
+              data-icon="square"
+              aria-label="停止生成"
+              title="停止生成 (Ctrl+C)"
+              hidden
+            ></button>
+            <button class="primary" id="send" disabled data-icon="arrow-up" aria-label="发送"></button>
+          </div>
+        </div>
+      </footer>
+    </main>
+    <div id="menu" hidden></div>
+    <dialog></dialog>
     <div id="toast" role="status" hidden></div>
   </body>
 </html>

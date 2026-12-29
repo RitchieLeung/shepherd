@@ -1,0 +1,556 @@
+"""Read only visible conversation messages from the foreground CLI's own history."""
+
+from datetime import datetime
+import json
+import os
+import sys
+import sqlite3
+import subprocess
+import hashlib
+import uuid
+import unicodedata
+from pathlib import Path
+from contextlib import closing
+
+home = Path.home()
+
+
+def check(ok):
+    if not ok:
+        raise ValueError()
+
+
+def valid(s):
+    try:
+        return str(uuid.UUID(s)) == s
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def safe(p, root):
+    check(
+        root in p.parents
+        and p.resolve() == p
+        and p.stat().st_uid == os.getuid()
+        and p.is_file()
+    )
+    return p
+
+
+def db(p, root):
+    mode = "?mode=ro" if Path(str(p) + "-wal").exists() else "?mode=ro&immutable=1"
+    conn = sqlite3.connect(safe(p, root).as_uri() + mode, uri=True, timeout=0.3)
+    conn.execute("pragma trusted_schema=off")
+    conn.execute("pragma query_only=on")
+    return closing(conn)
+
+
+def proc(q):
+    pid = q["pid"]
+    cwd = q["cwd"]
+    paths = []
+    resume = q["resume"]
+    if sys.platform == "darwin":
+        check(pid)
+        out = subprocess.check_output(
+            ["/usr/sbin/lsof", "-nP", "-p", str(pid), "-Fn"], timeout=2
+        )
+        paths = [
+            Path(line[1:])
+            for line in out.decode().splitlines()
+            if line.startswith("n/")
+        ]
+        check(Path(cwd) in paths)
+    else:
+        if not pid:
+            check(q["app"] == "Codex")
+            ids, matches = [q["root"]], []
+            for n in ids:
+                d = Path("/proc", str(n))
+                check(d.stat().st_uid == os.getuid() and len(ids) < 48)
+                if (d / "comm").read_text().strip() == "codex":
+                    matches.append(n)
+                else:
+                    ids.extend(
+                        map(int, (d / "task" / str(n) / "children").read_text().split())
+                    )
+            (pid,) = matches
+        d = Path("/proc", str(pid))
+        check(d.stat().st_uid == os.getuid())
+        if q["app"] == "Codex":
+            args = (d / "cmdline").read_bytes().rstrip(b"\0").decode().split("\0")
+            if args[1:2] == ["resume"]:
+                resume = args[-1]
+        try:
+            cwd = os.readlink(d / "cwd")
+            for f in (d / "fd").iterdir():
+                try:
+                    paths.append(Path(os.readlink(f)))
+                except OSError:
+                    pass
+        except PermissionError:
+            cwd = os.readlink(Path("/proc", str(q["root"]), "cwd"))
+    return pid, cwd, set(paths), resume
+
+
+def records(f, end):
+    """Walk JSONL backwards, keeping byte cursors and skipping oversized rows.
+
+    A single snapshot can outweigh the whole page of messages. Bound memory
+    per record instead of treating a fixed number of trailing bytes as a page.
+    """
+    f.seek(0, 2)
+    pos = min(f.tell(), end)
+    suffix = b""
+    while pos:
+        start = max(0, pos - 256 * 1024)
+        f.seek(start)
+        block = f.read(pos - start)
+        check(len(block) == pos - start)
+        right = len(block)
+        while True:
+            sep = block.rfind(b"\n", 0, right)
+            if suffix is not None:
+                if right - sep - 1 + len(suffix) > 3000000:
+                    suffix = None
+                else:
+                    suffix = block[sep + 1 : right] + suffix
+            if sep < 0 and start:
+                break
+            if suffix:
+                try:
+                    item = json.loads(suffix)
+                    if isinstance(item, dict):
+                        yield start + sep + 1, item
+                except (ValueError, UnicodeError):
+                    pass
+            suffix = b""
+            if sep < 0:
+                break
+            right = sep
+        pos = start
+
+
+def compact_marker(start, end):
+    label = "上下文已压缩"
+    if isinstance(start, int) and isinstance(end, int) and end > start:
+        label += f" · 耗时 {max(1, round((end - start) / 1000))} 秒"
+    return ["compact", label]
+
+
+def message(e, app, sid):
+    if app == "Claude Code":
+        if (
+            e.get("type") == "system"
+            and e.get("subtype") == "compact_boundary"
+            and e.get("sessionId") == sid
+            and not e.get("isSidechain")
+        ):
+            return ["compact", "上下文已压缩"]
+        role = e.get("type")
+        if (
+            role not in ["user", "assistant"]
+            or e.get("sessionId") != sid
+            or any(
+                e.get(k)
+                for k in [
+                    "isMeta",
+                    "isSidechain",
+                    "isCompactSummary",
+                    "isVisibleInTranscriptOnly",
+                ]
+            )
+        ):
+            return
+        msg = e.get("message", {})
+        if msg.get("role") != role:
+            return
+        parts = msg.get("content", [])
+        text = (
+            parts
+            if isinstance(parts, str)
+            else "\n".join(x["text"] for x in parts if x.get("type") == "text")
+        )
+        if text.startswith(
+            ("<local-command-", "<command-", "<system-reminder>", "<task-notification>")
+        ):
+            return
+    else:
+        if e.get("type") != "event_msg":
+            return
+        payload = e.get("payload", {})
+        if payload.get("type") != "item_completed":
+            return
+        item = payload.get("item", {})
+        if item.get("type") == "ContextCompaction":
+            return compact_marker(
+                payload.get("started_at_ms"), payload.get("completed_at_ms")
+            )
+        role = {"AgentMessage": "assistant", "UserMessage": "user"}.get(
+            item.get("type")
+        )
+        if not role:
+            return
+        text = "\n".join(
+            part["text"]
+            for part in item.get("content", [])
+            if part.get("type") in ["text", "Text"]
+        )
+    if text.strip():
+        return [role, text]
+
+
+def signature(s):
+    return "".join(x for x in unicodedata.normalize("NFKC", s).lower() if x.isalnum())
+
+
+def indexed(path, end):
+    """Use the CLI's public message projection only when caught up with this file."""
+    root = home / ".codex"
+    sid = path.stem[-36:]
+    try:
+        with db(root / "thread_history_1.sqlite", root) as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT next_rollout_byte_offset FROM thread_history_projection_state WHERE thread_id=?",
+                (sid,),
+            ).fetchone()
+            if not row or row[0] != path.stat().st_size:
+                return None
+            result = []
+            columns = {
+                col[1] for col in conn.execute("pragma table_info(thread_items)")
+            }
+            timing = (
+                "started_at_ms,completed_at_ms"
+                if {"started_at_ms", "completed_at_ms"} <= columns
+                else "NULL,NULL"
+            )
+            for n, kind, raw, start, finish in conn.execute(
+                f"SELECT rollout_ordinal,item_type,item_json,{timing} FROM thread_items "
+                "WHERE thread_id=? AND rollout_ordinal<? AND item_type IN ('userMessage','agentMessage','contextCompaction') "
+                "ORDER BY rollout_ordinal DESC",
+                (sid, end),
+            ):
+                item = json.loads(raw)
+                check(kind == item["type"])
+                if kind == "contextCompaction":
+                    if not finish:
+                        continue
+                    role, text = compact_marker(start, finish)
+                elif kind == "agentMessage":
+                    role, text = "assistant", item["text"]
+                else:
+                    role = "user"
+                    text = "\n".join(
+                        a["text"] for a in item["content"] if a.get("type") == "text"
+                    )
+                if text.strip():
+                    result.append((n, [role, text[:150000]]))
+                    if len(result) >= 41:
+                        break
+            return result or None
+    except (sqlite3.Error, OSError, KeyError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def codex_messages(path, page):
+    if page:
+        yield from page
+        return
+    with path.open("rb") as f:
+        for off, e in records(f, 2**60):
+            m = message(e, "Codex", path.stem[-36:])
+            if m:
+                yield off, m
+
+
+def same_event(event, changed):
+    # Both events are stamped on the CLI host. Reject delayed/replayed events.
+    try:
+        when = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00"))
+        return (
+            when.tzinfo is not None and abs(when.timestamp() * 1000 - changed) <= 1000
+        )
+    except (KeyError, ValueError, AttributeError, OverflowError):
+        return False
+
+
+def started_turn(path, changed):
+    """Seek straight to the current turn, even in a very large rollout."""
+    root = home / ".codex"
+    try:
+        with db(root / "thread_history_1.sqlite", root) as conn:
+            row = conn.execute(
+                "SELECT turn_id,rollout_byte_offset,status FROM thread_turns t "
+                "JOIN thread_history_projection_state p USING(thread_id) "
+                "WHERE t.thread_id=? AND p.next_rollout_byte_offset=? "
+                "ORDER BY t.rollout_ordinal DESC LIMIT 1",
+                (path.stem[-36:], path.stat().st_size),
+            ).fetchone()
+        if not row or row[2] != "inProgress":
+            return False
+        with path.open("rb") as f:
+            f.seek(row[1])
+            event = json.loads(f.readline(65536))
+        payload = event.get("payload", {})
+        return (
+            event.get("type") == "event_msg"
+            and payload.get("type") == "task_started"
+            and payload.get("turn_id") == row[0]
+            and same_event(event, changed)
+        )
+    except (
+        sqlite3.Error,
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+    ):
+        return False
+
+
+def completed_turn(path, changed):
+    """Corroborate a resume id with the last turn, not the file mtime."""
+    with path.open("rb") as f:
+        for _, e in records(f, 2**60):
+            if e.get("type") != "event_msg":
+                continue
+            kind = e.get("payload", {}).get("type")
+            if kind in ("task_started", "turn_aborted"):
+                return False
+            if kind == "task_complete":
+                return same_event(e, changed)
+    return False
+
+
+def codex(cwd, files, resume, q):
+    root = home / ".codex"
+    direct = {
+        x.stem
+        for x in files
+        if x.parent == root / "thread-writer-locks"
+        and x.suffix == ".lock"
+        and valid(x.stem)
+    }
+
+    def resolve(sid, raw):
+        path = safe(Path(raw), root / "sessions")
+        check(path.name.endswith(sid + ".jsonl"))
+        return path
+
+    with db(root / "state_5.sqlite", root) as conn:
+        if direct:
+            # Subagents and temporary writers also have locks. Only registered
+            # primary threads held by this foreground process are candidates.
+            check(len(direct) <= 512)
+            marks = ",".join("?" for _ in direct)
+            roots = conn.execute(
+                f"select id,rollout_path from threads where id in ({marks}) "
+                "and archived=0 and source in ('cli','vscode')",
+                tuple(direct),
+            ).fetchall()
+            check(roots)
+            if len(roots) == 1:
+                path = resolve(*roots[0])
+                return path, indexed(path, 2**60)
+        # A shared daemon owns the locks. The original resume id may be stale
+        # after /new, so also require a matching directory and a live turn event.
+        changed = q.get("changed")
+        if not direct and valid(resume) and isinstance(changed, int) and changed > 0:
+            state = q.get("state")
+            query = (
+                "select id,rollout_path from threads where cwd=? and archived=0 "
+                "and source in ('cli','vscode') "
+            )
+            if state == "working":
+                row = conn.execute(query + "and id=?", (cwd, resume)).fetchone()
+                if row:
+                    path = resolve(*row)
+                    if started_turn(path, changed):
+                        return path, indexed(path, 2**60)
+            elif state == "done" or (state == "idle" and q.get("turn", 0) > 0):
+                candidates = conn.execute(
+                    query + "and updated_at between ? and ? limit 2",
+                    (cwd, changed // 1000 - 1, changed // 1000 + 1),
+                ).fetchall()
+                if len(candidates) == 1 and candidates[0][0] == resume:
+                    path = resolve(*candidates[0])
+                    if completed_turn(path, changed):
+                        return path, indexed(path, 2**60)
+
+        # Last resort: compare only provider messages, never classify VT rows.
+        if "screen" not in q:
+            return None
+        screen = q["screen"]
+        view = signature(screen)
+        check(len(view) >= 32)
+        origin = (
+            "or (source='vscode' and originator='codex-tui')"
+            if any(
+                x[1] == "originator" for x in conn.execute("pragma table_info(threads)")
+            )
+            else ""
+        )
+        rows = (
+            roots
+            if direct
+            else conn.execute(
+                f"select id,rollout_path from threads where (cwd=? or id=?) and archived=0 and (id=? or source=? {origin}) order by updated_at desc limit 16",
+                (
+                    cwd,
+                    resume if valid(resume) else "",
+                    resume if valid(resume) else "",
+                    "cli",
+                ),
+            ).fetchall()
+        )
+        hits = []
+        for sid, raw in rows:
+            p = Path(raw)
+            if not valid(sid) or not p.name.endswith(sid + ".jsonl") or not p.exists():
+                continue
+            safe(p, root / "sessions")
+            page = indexed(p, 2**60)
+            for _, m in codex_messages(p, page):
+                if m[0] == "compact":
+                    continue
+                s = signature(m[1])
+                width = 48 if len(s) >= 48 else 32
+                if len(s) >= width and any(
+                    s[i : i + width] in view
+                    for i in range(0, len(s) - width + 1, width // 2)
+                ):
+                    hits.append((p, page))
+                    break
+                if m[0] == "user":
+                    break
+        (hit,) = hits
+        return hit
+
+
+def proto(buf):
+    it = iter(buf)
+
+    def num(first):
+        val = first & 127
+        for n in range(1, 11):
+            if first < 128:
+                return val
+            first = next(it)
+            val |= (first & 127) << (7 * n)
+        raise ValueError()
+
+    import itertools
+
+    result = {}
+    for b in it:
+        k, w = divmod(num(b), 8)
+        if w == 0:
+            result[k] = num(next(it))
+        else:
+            check(w in (1, 2, 5))
+            length = num(next(it)) if w == 2 else (8 if w == 1 else 4)
+            check(length <= len(buf))
+            data = bytes(itertools.islice(it, length))
+            check(len(data) == length)
+            if w == 2:
+                result[k] = data
+    return result
+
+
+def history(q):
+    app = q["app"]
+    page = None
+    pid, cwd, files, resume = proc(q)
+    if app == "Antigravity":
+        root = home / ".gemini" / "antigravity-cli"
+        (sid,) = [
+            p.stem
+            for p in files
+            if p.parent == root / "presence" and p.suffix == ".lock" and valid(p.stem)
+        ]
+        path = safe(root / "conversations" / (sid + ".db"), root)
+    elif app == "Claude Code":
+        root = home / ".claude"
+        info = json.loads(
+            safe(root / "sessions" / (str(pid) + ".json"), root).read_bytes()
+        )
+        sid = info["sessionId"]
+        check(valid(sid) and info["pid"] == pid and info["cwd"] == cwd)
+        if sys.platform == "linux" and info.get("procStart") is not None:
+            check(
+                str(info["procStart"])
+                == Path("/proc", str(pid), "stat")
+                .read_text()
+                .rsplit(")", 1)[1]
+                .split()[19]
+            )
+        (path,) = (root / "projects").glob("*/" + sid + ".jsonl")
+        safe(path, root / "projects")
+    else:
+        binding = codex(cwd, files, resume, q)
+        if binding is None:
+            return {"needsScreen": True}
+        path, page = binding
+        sid = path.stem[-36:]
+    # A byte position must never be interpreted as a projection ordinal.
+    source = "index" if page else "file"
+    key = hashlib.sha256((str(pid) + str(path) + source).encode()).hexdigest()[:24]
+    check(not q["before"] or q["key"] == key)
+    end = q["before"] or 2**60
+    items = []
+    more = None
+    total = 0
+    model = None
+
+    def add(n, m):
+        nonlocal total, more
+        if not m or not m[1].strip():
+            return False
+        text = m[1][:150000]
+        total += len(text)
+        items.append({"id": str(n), "role": m[0], "text": text})
+        if len(items) >= 40 or total >= 200000:
+            more = n or None
+            return True
+
+    if app == "Antigravity":
+        with db(path, root) as conn:
+            sql = "SELECT idx,step_type,step_payload FROM steps WHERE status=3 AND step_format=0 AND step_type IN (14,15) AND idx<? ORDER BY idx DESC LIMIT 600"
+            for n, k, payload in conn.execute(sql, (end,)):
+                step = proto(payload)
+                if step.get(1) != k or step.get(4) != 3:
+                    continue
+                body = proto(step.get(19 if k == 14 else 20, b""))
+                text = body.get(2 if k == 14 else 1, b"").decode()
+                if add(n, ["user" if k == 14 else "assistant", text]):
+                    break
+    elif page:
+        if q["before"]:
+            page = indexed(path, end)
+            check(page)
+        for i, (n, m) in enumerate(page):
+            if add(n, m):
+                if i + 1 == len(page):
+                    more = None
+                break
+    else:
+        with path.open("rb") as f:
+            for n, e in records(f, end):
+                if not model:
+                    if e.get("type") == "turn_context":
+                        model = e["payload"].get("model")
+                    elif app == "Claude Code" and e.get("type") == "assistant":
+                        model = e.get("message", {}).get("model")
+                if add(n, message(e, app, sid)):
+                    break
+    return dict(key=key, items=items[::-1], before=more, model=model)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(history(json.load(sys.stdin)), ensure_ascii=False))
+    except Exception:
+        print("null")
