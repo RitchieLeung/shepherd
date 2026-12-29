@@ -31,9 +31,12 @@ test('provider registry and stats cover Codex, Antigravity and Claude Code consi
 })
 
 test('extractResumeId handles flags before and after resume without false positives', () => {
+  const sid = '01a2889c-d5df-7d82-adbc-e40673a780e5'
   assert.equal(extractResumeId(['codex', 'resume', 'abc-123']), 'abc-123')
   assert.equal(extractResumeId(['codex', '--model', 'o3', 'resume', 'abc-123']), 'abc-123')
   assert.equal(extractResumeId(['codex', 'resume', 'abc-123', '--full-auto']), 'abc-123')
+  assert.equal(extractResumeId(['codex', 'resume', '-C', '/work/repo', sid]), sid)
+  assert.equal(extractResumeId(['codex', 'resume', '-C', '/work/repo', 'example']), 'example')
   assert.equal(extractResumeId(['codex', 'resume', '--last']), null)
   assert.equal(extractResumeId(['codex', '--help']), null)
 })
@@ -150,6 +153,7 @@ sys.path.insert(0, "src")
 import history as h
 
 assert h.extract_resume(["codex", "--model", "o3", "resume", "sid-1", "--full-auto"]) == "sid-1"
+assert h.extract_resume(["codex", "resume", "-C", "/work/repo", "01a2889c-d5df-7d82-adbc-e40673a780e5"]) == "01a2889c-d5df-7d82-adbc-e40673a780e5"
 assert h.extract_resume(["codex", "resume", "--last"]) is None
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -221,6 +225,33 @@ with tempfile.TemporaryDirectory() as tmp:
     with patch.object(h, "proc", return_value=(42, str(real_dir), set(), None)):
         res = h.history(dict(app="Claude Code", before=None, key=None))
         assert res["items"][0]["text"] == "right"
+
+    # 5. Codex screen fallback matches replies containing Markdown links whose URLs TUI hides
+    md_sid = str(uuid.uuid4())
+    md_rollout = sessions / f"{md_sid}.jsonl"
+    md_text = (
+        "已全部合并到主分支：[!1047](https://gitlab.example.invalid/org/repo/-/merge_requests/1047) 修复测试基线，"
+        "[!1046](https://gitlab.example.invalid/org/repo/-/merge_requests/1046) 升级诊断遥测修复，CI 全部通过。"
+    )
+    md_rollout.write_text(
+        json.dumps(
+            dict(
+                type="event_msg",
+                payload=dict(
+                    type="item_completed",
+                    item=dict(type="AgentMessage", content=[dict(type="Text", text=md_text)]),
+                ),
+            ),
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+    with sqlite3.connect(root / "state_5.sqlite") as db:
+        db.execute("insert into threads values(?,?,?,0,'cli',2)", (md_sid, str(real_dir), str(md_rollout)))
+    rendered_screen = "已全部合并到主分支：!1047 修复测试基线，!1046 升级诊断遥测修复，CI 全部通过。"
+    with patch.object(h, "proc", return_value=(42, str(real_dir), set(), None)):
+        res = h.history(dict(app="Codex", screen=rendered_screen, before=None, key=None))
+        assert res["items"][0]["text"] == md_text
 `,
     ],
     { timeout: 12000 },

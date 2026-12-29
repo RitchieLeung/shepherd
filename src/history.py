@@ -3,6 +3,7 @@
 from datetime import datetime
 import json
 import os
+import re
 import sys
 import sqlite3
 import subprocess
@@ -87,6 +88,24 @@ def held_locks(pid, folder):
         return set()
 
 
+VALUE_FLAGS = {
+    "-C",
+    "--cd",
+    "-m",
+    "--model",
+    "-c",
+    "--config",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "-a",
+    "--ask-for-approval",
+    "-i",
+    "--image",
+}
+
+
 def extract_resume(args):
     if len(args) < 3:
         return None
@@ -94,9 +113,20 @@ def extract_resume(args):
         idx = args.index("resume", 1)
     except ValueError:
         return None
-    for arg in args[idx + 1 :]:
-        if arg and not arg.startswith("-"):
+    tail = [a for a in args[idx + 1 :] if a]
+    for arg in tail:
+        if valid(arg):
             return arg
+    i = 0
+    while i < len(tail):
+        arg = tail[i]
+        if arg in VALUE_FLAGS:
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        return arg
     return None
 
 
@@ -426,19 +456,24 @@ def completed_turn(path, changed):
 
 
 def tui_start_ms(files, root):
-    # Only stat the foreground TUI's original log. Its contents are private
+    # Only stat the foreground TUI's original .1.log. Its contents are private
     # and its UUID identifies the client process, not the conversation.
-    logs = [
-        path
-        for path in files
-        if path.parent == root / "log/tui"
-        and path.name.endswith(".1.log")
-        and valid(path.name[:-6])
-    ]
-    if len(logs) == 1:
-        birth = getattr(safe(logs[0], root).stat(), "st_birthtime", None)
-        if birth:
-            return round(birth * 1000)
+    # Long-lived TUIs rotate to <uuid>.2.log, <uuid>.3.log, etc.; always resolve
+    # back to <uuid>.1.log for the original launch timestamp.
+    client_ids = set()
+    for path in files:
+        if path.parent != root / "log/tui" or not path.name.endswith(".log"):
+            continue
+        parts = path.name[:-4].rsplit(".", 1)
+        if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) >= 1 and valid(parts[0]):
+            client_ids.add(parts[0])
+    if len(client_ids) == 1:
+        (cid,) = client_ids
+        first = root / "log/tui" / f"{cid}.1.log"
+        if first.exists():
+            birth = getattr(safe(first, root).stat(), "st_birthtime", None)
+            if birth:
+                return round(birth * 1000)
 
 
 def connected_writers(pid, root):
@@ -633,12 +668,22 @@ def codex(cwd, files, resume, q):
             for _, m in codex_messages(p, page):
                 if m[0] == "compact":
                     continue
-                s = signature(m[1])
-                width = 48 if len(s) >= 48 else 32
-                if len(s) >= width and any(
-                    s[i : i + width] in view
-                    for i in range(0, len(s) - width + 1, width // 2)
-                ):
+                # TUI renders Markdown links [label](url) without showing the raw URL.
+                visible = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", m[1])
+                candidates = [signature(m[1])]
+                vis_sig = signature(visible)
+                if vis_sig != candidates[0]:
+                    candidates.append(vis_sig)
+                matched = False
+                for s in candidates:
+                    width = 48 if len(s) >= 48 else 32
+                    if len(s) >= width and any(
+                        s[i : i + width] in view
+                        for i in range(0, len(s) - width + 1, width // 2)
+                    ):
+                        matched = True
+                        break
+                if matched:
                     hits.append((p, page))
                     break
                 if m[0] == "user":

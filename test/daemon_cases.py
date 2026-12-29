@@ -132,3 +132,15 @@ with tempfile.TemporaryDirectory() as tmp:
         db.execute("update threads set created_at_ms=12010 where id=?", (other,))
         db.commit()
         assert read(locks).get("needsScreen")
+
+    # Rotated TUI log (<uuid>.2.log) resolves launch time from sibling <uuid>.1.log
+    # and never falls back to .2.log's own creation time if .1.log is missing.
+    cid = str(uuid.uuid4())
+    log1 = root / "log/tui" / f"{cid}.1.log"
+    log2 = root / "log/tui" / f"{cid}.2.log"
+    log1.touch()
+    log2.touch()
+    if hasattr(log1.stat(), "st_birthtime"):
+        assert h.tui_start_ms({log2}, root) == round(log1.stat().st_birthtime * 1000)
+        log1.unlink()
+        assert h.tui_start_ms({log2}, root) is None

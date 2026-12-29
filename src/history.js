@@ -4,13 +4,39 @@ import { fail } from './errors.js'
 
 const script = readFileSync(new URL('history.py', import.meta.url), 'utf8')
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const VALUE_FLAGS = new Set([
+  '-C',
+  '--cd',
+  '-m',
+  '--model',
+  '-c',
+  '--config',
+  '-p',
+  '--profile',
+  '-s',
+  '--sandbox',
+  '-a',
+  '--ask-for-approval',
+  '-i',
+  '--image',
+])
+
 export function extractResumeId(argv) {
   if (!Array.isArray(argv) || argv.length < 3) return null
   const idx = argv.indexOf('resume', 1)
   if (idx < 1) return null
-  for (let i = idx + 1; i < argv.length; i++) {
-    const arg = argv[i]
-    if (typeof arg === 'string' && arg && !arg.startsWith('-')) return arg
+  const tail = argv.slice(idx + 1).filter((a) => typeof a === 'string' && a)
+  const uuid = tail.find((a) => UUID_RE.test(a))
+  if (uuid) return uuid
+  for (let i = 0; i < tail.length; i++) {
+    const arg = tail[i]
+    if (VALUE_FLAGS.has(arg)) {
+      i++
+      continue
+    }
+    if (arg.startsWith('-')) continue
+    return arg
   }
   return null
 }
