@@ -1,3 +1,5 @@
+import { providerByApp, providerCommands } from './providers.js'
+
 export function stage(r) {
   if (['blocked', 'error'].includes(r.state)) return 'attention'
   if (r.state === 'working') return 'working'
@@ -24,8 +26,8 @@ export function stats(text) {
   const n = Number(hit?.[1])
   const model =
     tail
-      .map((x) => x.trim())
-      .find((x) => /^(?:gpt-|o\d)/i.test(x))
+      .map((x) => x.trim().replace(/^[^a-zA-Z0-9]+/, ''))
+      .find((x) => /^(?:gpt-|o\d|claude[\s-]|gemini[\s-])/i.test(x))
       ?.split(/[·│|]/)[0]
       .trim() ||
     (tail.at(-1)?.startsWith('Context ')
@@ -40,53 +42,18 @@ export function stats(text) {
     model: model?.length <= 48 ? model : undefined,
   }
 }
-const hints = {
-  model: '选择模型',
-  effort: '思考强度',
-  status: '会话状态',
-  context: '上下文用量',
-  permissions: '会话权限',
-  compact: '压缩上下文',
-  clear: '重置会话',
-  new: '新对话',
-  usage: '查看配额',
-  help: '快捷键与帮助',
-  plan: '计划模式',
-  review: '代码审查',
-  diff: '查看改动',
-  mcp: 'MCP 工具',
-  skills: '技能',
-  ps: '后台终端',
-  rename: '重命名',
-}
+
 export function commands(app) {
-  return (
-    {
-      Codex: 'model permissions compact new status diff plan review mcp skills ps rename',
-      Antigravity: 'model effort compact clear context usage help',
-      'Claude Code': 'model permissions compact clear context usage help status',
-    }[app] || ''
-  )
-    .split(' ')
-    .map((k) => [k, hints[k]])
+  return providerCommands(app)
 }
 
 // Shared by typed messages and uploads. Only explicit queue/steer requests
 // can choose a working-mode key.
 export function submissionKey(app, delivery) {
-  if (delivery === 'send') return '\r'
-  if (!['queue', 'steer'].includes(delivery)) throw Error('invalid delivery')
-  const alternate = delivery === 'steer'
-  switch (app) {
-    case 'Codex':
-      return alternate ? '\r' : '\t'
-    case 'Claude Code':
-      return alternate ? '\x1b[13;5u' : '\r'
-    case 'Antigravity':
-      return alternate ? '\x1bm' : '\r'
-    default:
-      throw Error('unsupported terminal')
-  }
+  if (!['send', 'queue', 'steer'].includes(delivery)) throw Error('invalid delivery')
+  const provider = providerByApp(app)
+  if (!provider) throw Error('unsupported terminal')
+  return provider.keys[delivery]
 }
 
 // Display only. Never decide whether to submit a command from CLI wording.

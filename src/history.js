@@ -1,18 +1,37 @@
 import { readFileSync } from 'node:fs'
+import { providerByApp } from '../public/providers.js'
+import { fail } from './errors.js'
+
 const script = readFileSync(new URL('history.py', import.meta.url), 'utf8')
+
+export function extractResumeId(argv) {
+  if (!Array.isArray(argv) || argv.length < 3) return null
+  const idx = argv.indexOf('resume', 1)
+  if (idx < 1) return null
+  for (let i = idx + 1; i < argv.length; i++) {
+    const arg = argv[i]
+    if (typeof arg === 'string' && arg && !arg.startsWith('-')) return arg
+  }
+  return null
+}
+
 export async function history(core, t, app, { before, key } = {}) {
-  if (before != null && (!Number.isSafeInteger(before) || before <= 0 || typeof key !== 'string'))
-    throw Error()
+  fail(
+    before == null || (Number.isSafeInteger(before) && before > 0 && typeof key === 'string'),
+    'invalid_cursor',
+    'invalid history cursor',
+    { stage: 'refused' },
+  )
   const fg = t.foreground
-  if (fg && !{ Codex: ['codex'], Antigravity: ['agy'], 'Claude Code': ['claude'] }[app]?.includes(fg.name))
-    return null
+  const fgNames = providerByApp(app)?.fgNames
+  if (fg && !fgNames?.includes(fg.name)) return null
   const slash = t.address.lastIndexOf('/')
   const q = {
     app,
     root: t.pid,
     pid: fg?.pid || null,
     cwd: fg?.cwd || t.cwd,
-    resume: fg?.argv?.[1] === 'resume' ? fg.argv.at(-1) : null,
+    resume: extractResumeId(fg?.argv),
     turn: t.turn,
     seen: t.turn > 0 && t.labels?.['herdr.seen'] === String(t.turn),
     state: t.status?.state,

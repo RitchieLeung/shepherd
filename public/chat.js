@@ -124,8 +124,11 @@ export function chat(v, id) {
   let key,
     before,
     fetching = false,
+    queuedOlder = false,
     timer,
+    scrollFrame = 0,
     resolved = false,
+    bound = false,
     loaded = false,
     position = -1,
     hits = [],
@@ -139,7 +142,11 @@ export function chat(v, id) {
   }
   const following = () => reader.scrollHeight - reader.scrollTop - reader.clientHeight < 38
   reader.onscroll = () => {
-    $('#tail').hidden = following()
+    if (scrollFrame) return
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = 0
+      $('#tail').hidden = following()
+    })
   }
   $('#finder').hidden = true
   const search = $('#finder input')
@@ -171,13 +178,19 @@ export function chat(v, id) {
     find()
   }
   async function load(older = false) {
-    if (fetching || v.abort.signal.aborted) return
+    if (v.abort.signal.aborted) return
+    if (fetching) {
+      // Never drop an explicit "load older" click if a background poll is in flight.
+      if (older) queuedOlder = true
+      return
+    }
     if (older && !before) {
       reader.scrollTop = 0
       return
     }
     const request = epoch
     fetching = true
+    if (!older) v.dirty = false
     earlier.disabled = true
     try {
       const h = await action('history', { id, before: older ? before : null, key }, v.abort.signal)
@@ -189,8 +202,17 @@ export function chat(v, id) {
             before = h.before
             earlier.hidden = !before
           } else toast('当前无法核对更早的消息，可稍后重试。')
+        } else if (h && h.key) {
+          // Bound cleanly to a brand-new empty conversation; do not mark stale or spam polling.
+          key = h.key
+          before = h.before ?? null
+          earlier.hidden = !before
+          bound = true
+          v.stale = false
+        } else {
+          bound = false
+          v.stale = true
         }
-        if (!older) v.stale = true
         return
       }
       const height = reader.scrollHeight,
@@ -223,6 +245,7 @@ export function chat(v, id) {
       if (older) content.prepend(fresh)
       else content.append(fresh)
       earlier.hidden = !before
+      bound = true
       loaded = true
       v.stale = false
       if (!older && h.model) {
@@ -239,11 +262,17 @@ export function chat(v, id) {
     } finally {
       if (!older && request === epoch && !v.abort.signal.aborted) {
         resolved = true
-        if (v.stale) paint(true)
+        if (v.stale || bound) paint(true)
       }
       fetching = false
       earlier.disabled = false
-      if (request !== epoch) load()
+      if (request !== epoch) {
+        queuedOlder = false
+        load()
+      } else if (queuedOlder) {
+        queuedOlder = false
+        load(true)
+      }
     }
   }
   function paint(force = false) {
@@ -262,7 +291,12 @@ export function chat(v, id) {
       source.textContent = loaded ? '正在重试同步 · 可切到终端查看最新内容' : '正在读取对话…'
       return
     }
-    source.textContent = loaded || v.peek || v.attention ? '实时终端' : '实时终端 · 暂未匹配到原生对话'
+    source.textContent =
+      loaded || v.peek || v.attention
+        ? '实时终端'
+        : bound
+          ? '实时终端 · 新对话尚无消息'
+          : '实时终端 · 暂未匹配到原生对话'
     const buf = v.term.buffer.active
     const blocks = []
     for (let n = loaded ? buf.baseY : 0; n < buf.length; n++) {
@@ -313,7 +347,11 @@ export function chat(v, id) {
       }, 120)
   }
   const interval = setInterval(() => {
-    if (!document.hidden && !reader.hidden && (v.working || v.attention || v.dirty || v.stale || !loaded)) {
+    if (
+      !document.hidden &&
+      !reader.hidden &&
+      (v.working || v.attention || v.dirty || v.stale || (!loaded && !bound))
+    ) {
       v.dirty = false
       load()
     }
@@ -323,6 +361,7 @@ export function chat(v, id) {
     () => {
       clearInterval(interval)
       clearTimeout(timer)
+      cancelAnimationFrame(scrollFrame)
     },
     { once: true },
   )
@@ -333,7 +372,7 @@ export function chat(v, id) {
   function clearConversation() {
     nodes.clear()
     key = before = undefined
-    loaded = resolved = false
+    loaded = resolved = bound = false
     earlier.hidden = true
     content.replaceChildren()
     search.value = ''

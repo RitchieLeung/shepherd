@@ -1,6 +1,6 @@
-// Herdr Core framed transport. One Unix connection per view, never shared
-// between browser tabs. Only server code chooses methods and channel numbers.
+// Herdr Core framed transport. Only server code chooses methods and channel numbers.
 import { createConnection } from 'node:net'
+import { LiveError } from './errors.js'
 
 function frame(channel, kind, bytes) {
   const b = Buffer.allocUnsafe(9 + bytes.length)
@@ -27,24 +27,40 @@ export function connect(path, ended) {
     socket.destroy()
     for (const p of pending.values()) {
       clearTimeout(p.timer)
-      p.reject(Error('core closed'))
+      p.reject(new LiveError('core_closed', 'core connection closed'))
     }
     pending.clear()
     ended()
   }
   socket.on('close', close).on('error', close)
   function write(ch, kind, b) {
-    if (closed || socket.writableLength > 2 ** 22) throw Error('offline')
+    if (closed || socket.writableLength > 2 ** 22)
+      throw new LiveError('core_offline', 'core transport unavailable')
     socket.write(frame(ch, kind, b))
   }
   function call(method, params = {}, timeout = 15000) {
-    if (closed) return Promise.reject(Error('closed'))
+    if (closed) return Promise.reject(new LiveError('core_closed', 'core connection closed'))
     const id = next++
     const s = JSON.stringify({ jsonrpc: '2.0', id, method, params })
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject, timer: setTimeout(close, timeout) })
-      if (!id) socket.write(s + '\n')
-      else write(0, 0, Buffer.from(s))
+      const timer = setTimeout(() => {
+        if (!pending.delete(id)) return
+        const err = new LiveError('core_timeout', `core timeout: ${method}`)
+        if (id === 0) {
+          close()
+        } else {
+          reject(err)
+        }
+      }, timeout)
+      pending.set(id, { resolve, reject, timer })
+      try {
+        if (!id) socket.write(s + '\n')
+        else write(0, 0, Buffer.from(s))
+      } catch (err) {
+        pending.delete(id)
+        clearTimeout(timer)
+        reject(err)
+      }
     })
   }
   function result(b) {
@@ -53,8 +69,13 @@ export function connect(path, ended) {
     if (!p) return
     pending.delete(r.id)
     clearTimeout(p.timer)
-    if (r.error) p.reject(Error('core refused'))
-    else p.resolve(r.result)
+    if (r.error) {
+      const detail =
+        typeof r.error === 'object' ? r.error.message || JSON.stringify(r.error) : String(r.error)
+      p.reject(new LiveError('core_error', `core refused: ${detail}`, { cause: r.error }))
+    } else {
+      p.resolve(r.result)
+    }
   }
   function deliver(ch, kind, b) {
     if (!handler) {
@@ -104,7 +125,7 @@ export function connect(path, ended) {
     call,
     close,
     listen(ch, fn) {
-      if (closed || !ch) throw Error('stream closed')
+      if (closed || !ch) throw new LiveError('stream_closed', 'stream closed')
       channel = ch
       handler = fn
       for (const tuple of early.splice(0)) deliver(...tuple)
@@ -116,7 +137,7 @@ export function connect(path, ended) {
       write(channel, 3, b)
     },
     input(bytes) {
-      if (!channel) throw Error('not attached')
+      if (!channel) throw new LiveError('not_attached', 'terminal not attached')
       write(channel, 0, bytes)
     },
   }

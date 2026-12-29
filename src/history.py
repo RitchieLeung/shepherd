@@ -87,6 +87,19 @@ def held_locks(pid, folder):
         return set()
 
 
+def extract_resume(args):
+    if len(args) < 3:
+        return None
+    try:
+        idx = args.index("resume", 1)
+    except ValueError:
+        return None
+    for arg in args[idx + 1 :]:
+        if arg and not arg.startswith("-"):
+            return arg
+    return None
+
+
 def proc(q):
     pid = q["pid"]
     cwd = q["cwd"]
@@ -99,10 +112,11 @@ def proc(q):
         )
         paths = [
             Path(line[1:])
-            for line in out.decode().splitlines()
+            for line in out.decode("utf-8", "replace").splitlines()
             if line.startswith("n/")
         ]
-        check(Path(cwd) in paths)
+        cwd_path = Path(cwd)
+        check(cwd_path in paths or cwd_path.resolve() in paths)
     else:
         if not pid:
             name = {"Codex": "codex", "Antigravity": "agy", "Claude Code": "claude"}[
@@ -122,9 +136,16 @@ def proc(q):
         d = procfs / str(pid)
         check(d.stat().st_uid == os.getuid())
         if q["app"] == "Codex":
-            args = (d / "cmdline").read_bytes().rstrip(b"\0").decode().split("\0")
-            if args[1:2] == ["resume"]:
-                resume = args[-1]
+            args = (
+                (d / "cmdline")
+                .read_bytes()
+                .rstrip(b"\0")
+                .decode("utf-8", "replace")
+                .split("\0")
+            )
+            found = extract_resume(args)
+            if found:
+                resume = found
         try:
             cwd = os.readlink(d / "cwd")
         except PermissionError:
@@ -310,6 +331,26 @@ def indexed(path, end):
                         break
             return result or None
     except (sqlite3.Error, OSError, KeyError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def codex_tail_model(path):
+    try:
+        with path.open("rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            start = max(0, size - 256 * 1024)
+            f.seek(start)
+            chunk = f.read(size - start)
+        for line in reversed(chunk.splitlines()):
+            if b'"turn_context"' not in line:
+                continue
+            item = json.loads(line)
+            if item.get("type") == "turn_context":
+                m = item.get("payload", {}).get("model")
+                if isinstance(m, str) and m:
+                    return m
+    except (OSError, ValueError, TypeError, AttributeError):
         return None
 
 
@@ -660,7 +701,26 @@ def history(q):
         if has_start:
             stat = (procfs / str(pid) / "stat").read_text()
             check(str(info["procStart"]) == stat.rsplit(")", 1)[1].split()[19])
-        (path,) = (root / "projects").glob("*/" + sid + ".jsonl")
+        candidates = list((root / "projects").glob("*/" + sid + ".jsonl"))
+        if len(candidates) > 1 and info.get("cwd"):
+            expected_cwd = info["cwd"]
+            matched = []
+            for cand in candidates:
+                try:
+                    safe(cand, root / "projects")
+                    with cand.open("rb") as f:
+                        for _ in range(16):
+                            raw = f.readline(65536)
+                            if not raw:
+                                break
+                            row = json.loads(raw)
+                            if isinstance(row, dict) and row.get("cwd") == expected_cwd:
+                                matched.append(cand)
+                                break
+                except (OSError, ValueError):
+                    continue
+            candidates = matched
+        (path,) = candidates
         safe(path, root / "projects")
     else:
         binding = codex(cwd, files, resume, q)
@@ -697,13 +757,15 @@ def history(q):
                 if step.get(1) != k or step.get(4) != 3:
                     continue
                 body = proto(step.get(19 if k == 14 else 20, b""))
-                text = body.get(2 if k == 14 else 1, b"").decode()
+                text = body.get(2 if k == 14 else 1, b"").decode("utf-8", "replace")
                 if add(n, ["user" if k == 14 else "assistant", text]):
                     break
     elif page:
         if q["before"]:
             page = indexed(path, end)
             check(page)
+        else:
+            model = codex_tail_model(path)
         for i, (n, m) in enumerate(page):
             if add(n, m):
                 if i + 1 == len(page):
@@ -725,5 +787,7 @@ def history(q):
 if __name__ == "__main__":
     try:
         print(json.dumps(history(json.load(sys.stdin)), ensure_ascii=False))
-    except Exception:
+    except Exception as exc:
+        if os.environ.get("SHEPHERD_DEBUG") == "1":
+            print(f"[history.py] {type(exc).__name__}: {exc}", file=sys.stderr)
         print("null")

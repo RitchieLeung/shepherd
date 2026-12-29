@@ -1,4 +1,6 @@
 import { stage, stages, label } from './model.js'
+import { PROVIDER_LIST, providerByApp } from './providers.js'
+
 export const $ = (s) => document.querySelector(s)
 export function el(tag, cls = '', text = '') {
   const e = document.createElement(tag)
@@ -32,16 +34,24 @@ export async function post(path, body, signal) {
     body: JSON.stringify(body),
     signal,
   })
-  if (!r.ok) throw Error('request failed')
+  if (!r.ok) {
+    let code
+    try {
+      const payload = await r.json()
+      if (typeof payload?.error === 'string') code = payload.error
+    } catch {}
+    throw Object.assign(Error('request failed'), { status: r.status, code })
+  }
   return r
 }
 export const action = (op, body = {}, signal) => post('action', { op, ...body }, signal).then((r) => r.json())
 export function mark(r) {
-  const [c, s] = r.app === 'Codex' ? ['codex', ''] : r.app === 'Antigravity' ? ['agy', ''] : ['cc', '✳']
-  const m = el('span', 'mark ' + c, s)
+  const badge = providerByApp(r.app)?.badge || 'cc'
+  const s = badge === 'cc' ? '✳' : ''
+  const m = el('span', 'mark ' + badge, s)
   if (!s)
     m.innerHTML =
-      c === 'codex'
+      badge === 'codex'
         ? '<svg viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="10" fill="#242633"/><path d="m6 9 4 3-4 3m6 0h6" stroke="white" stroke-width="1.9" fill="none"/></svg>'
         : '<svg viewBox="0 0 24 24"><path d="M1 20Q6 20 10 6L14 10Q9 20 1 20" fill="#28b790"/><path d="M8 11L10 6Q12 3 14 7L20 19Z" fill="#447afa"/><path d="M10 6Q13 2 15 7Q20 19 23 20Q14 20 10 6" fill="#ee6269"/></svg>'
   return m
@@ -158,7 +168,11 @@ export function board({ open, leave, settings, updated }) {
     connected = false,
     pending,
     loading = false,
-    rev = 0
+    rev = 0,
+    lastBoardSig = '',
+    lastSideSig = '',
+    lastRelatedSig = '',
+    lastActiveSig = ''
   function display(row) {
     return { ...row, ...details[row.id] }
   }
@@ -172,7 +186,7 @@ export function board({ open, leave, settings, updated }) {
     $('#query').value = ''
     $('.search').hidden = true
     $('.scroll').scrollTop = 0
-    render()
+    render(true)
   }
   function usage(r, small) {
     const n = r.usage,
@@ -249,7 +263,7 @@ export function board({ open, leave, settings, updated }) {
           async () => {
             try {
               data = await action('finish', { key: item.key, done: !item.done })
-              render()
+              render(true)
             } catch {
               toast('未能更新待办')
             }
@@ -259,103 +273,146 @@ export function board({ open, leave, settings, updated }) {
       )
     return line
   }
-  function render() {
+  function render(force = false) {
     const visible = matching(),
       todo = data.tasks.filter((t) => !t.done),
       attention = rows.filter((r) => stage(r) === 'attention'),
-      unread = rows.filter((r) => stage(r) === 'unread')
-    for (const nav of [$('#pages'), $('#bottom')]) {
-      nav.replaceChildren(
-        ...Object.entries(pages).map(([k, [name, i]]) => {
-          const b = btn(name, i, () => navigate(k), !active && k === page ? 'selected' : '')
-          b.dataset.page = k
-          const n =
-            k === 'agents'
-              ? unread.length + attention.length
-              : k === 'inbox'
-                ? todo.length + attention.length
-                : 0
-          if (n) b.append(el('span', 'badge', '' + n))
-          return b
-        }),
-      )
-    }
-    $('#count').replaceChildren('我的 Agent', el('span', '', rows.length))
-    $('#sessions').replaceChildren(...visible.map((r) => agent(r, true)))
-    const main = $('#groups')
-    main.replaceChildren()
-    $('#crumb').textContent = $('h1').textContent = pages[page][0]
-    $('#connection').hidden = page !== 'agents'
-    const remote = rows.filter((r) => r.remote).length
-    $('#connection').replaceChildren(
-      el('span', 'dot ' + (connected ? 'working' : '')),
-      connected ? 'Herdr 已连接' : '正在连接 Herdr…',
-      el('span', '', connected ? '本机 ' + (rows.length - remote) + ' · 远端 ' + remote : ''),
-    )
-    $('#create').hidden = !['agents', 'inbox'].includes(page)
-    $('#create').lastChild.textContent = page === 'agents' ? '新建会话' : '新建待办'
-    let count = 0
-    for (const [k, v] of Object.entries(stages)) {
-      if (page !== 'agents' && !(page === 'inbox' && k === 'attention')) continue
-      const group = visible
-        .filter((r) => stage(r) === k)
-        .sort((a, b) => (k === 'idle' ? 0 : b.changed - a.changed))
-      if (!group.length) continue
-      count += group.length
-      const head = btn(
-        '',
-        '',
-        () => {
-          if (collapsed.has(k)) collapsed.delete(k)
-          else collapsed.add(k)
-          render()
-        },
-        'group',
-      )
-      head.append(
-        icon(collapsed.has(k) ? 'chevron-right' : 'chevron-down'),
-        el('span', 'dot ' + k),
-        v,
-        el('span', 'badge', group.length),
-      )
-      main.append(head)
-      if (!collapsed.has(k)) {
-        const list = el('div', 'list ' + k)
-        list.append(...group.map((r) => agent(r)))
-        main.append(list)
+      unread = rows.filter((r) => stage(r) === 'unread'),
+      queryVal = $('#query').value,
+      minuteBucket = Math.floor(Date.now() / 60000)
+
+    const sideSig = JSON.stringify([
+      active,
+      page,
+      unread.length,
+      attention.length,
+      todo.length,
+      rows.length,
+      visible.map((r) => [r.id, r.name, r.app, r.ref, r.tab, r.state, r.kind, r.turn, r.seen, r.usage]),
+    ])
+    if (force || sideSig !== lastSideSig) {
+      lastSideSig = sideSig
+      for (const nav of [$('#pages'), $('#bottom')]) {
+        nav.replaceChildren(
+          ...Object.entries(pages).map(([k, [name, i]]) => {
+            const b = btn(name, i, () => navigate(k), !active && k === page ? 'selected' : '')
+            b.dataset.page = k
+            const n =
+              k === 'agents'
+                ? unread.length + attention.length
+                : k === 'inbox'
+                  ? todo.length + attention.length
+                  : 0
+            if (n) b.append(el('span', 'badge', '' + n))
+            return b
+          }),
+        )
       }
+      $('#count').replaceChildren('我的 Agent', el('span', '', rows.length))
+      $('#sessions').replaceChildren(...visible.map((r) => agent(r, true)))
     }
-    if (page !== 'agents') {
-      const items = (
-        page === 'events' ? data.events : page === 'done' ? data.tasks.filter((t) => t.done) : todo
-      ).filter((t) => (t.title || t.name).toLowerCase().includes($('#query').value.toLowerCase()))
-      count += items.length
-      if (items.length) {
-        const list = el('div', 'list entries')
-        list.append(...items.map(entry))
-        main.append(list)
-      }
-    }
-    $('#total').textContent = count
-    if (!count)
-      main.append(
-        el(
-          'p',
-          'muted',
-          connected ? '暂无' + (page === 'agents' ? '匹配的会话' : pages[page][0]) : '正在连接…',
-        ),
+
+    const boardSig = JSON.stringify([
+      page,
+      connected,
+      queryVal,
+      minuteBucket,
+      [...collapsed].sort(),
+      visible,
+      page === 'events' ? data.events : data.tasks,
+    ])
+    if (force || (!active && boardSig !== lastBoardSig)) {
+      lastBoardSig = boardSig
+      const main = $('#groups')
+      main.replaceChildren()
+      $('#crumb').textContent = $('h1').textContent = pages[page][0]
+      $('#connection').hidden = page !== 'agents'
+      const remote = rows.filter((r) => r.remote).length
+      $('#connection').replaceChildren(
+        el('span', 'dot ' + (connected ? 'working' : '')),
+        connected ? 'Herdr 已连接' : '正在连接 Herdr…',
+        el('span', '', connected ? '本机 ' + (rows.length - remote) + ' · 远端 ' + remote : ''),
       )
+      $('#create').hidden = !['agents', 'inbox'].includes(page)
+      $('#create').lastChild.textContent = page === 'agents' ? '新建会话' : '新建待办'
+      let count = 0
+      for (const [k, v] of Object.entries(stages)) {
+        if (page !== 'agents' && !(page === 'inbox' && k === 'attention')) continue
+        const group = visible
+          .filter((r) => stage(r) === k)
+          .sort((a, b) => (k === 'idle' ? 0 : b.changed - a.changed))
+        if (!group.length) continue
+        count += group.length
+        const head = btn(
+          '',
+          '',
+          () => {
+            if (collapsed.has(k)) collapsed.delete(k)
+            else collapsed.add(k)
+            render(true)
+          },
+          'group',
+        )
+        head.append(
+          icon(collapsed.has(k) ? 'chevron-right' : 'chevron-down'),
+          el('span', 'dot ' + k),
+          v,
+          el('span', 'badge', group.length),
+        )
+        main.append(head)
+        if (!collapsed.has(k)) {
+          const list = el('div', 'list ' + k)
+          list.append(...group.map((r) => agent(r)))
+          main.append(list)
+        }
+      }
+      if (page !== 'agents') {
+        const items = (
+          page === 'events' ? data.events : page === 'done' ? data.tasks.filter((t) => t.done) : todo
+        ).filter((t) => (t.title || t.name).toLowerCase().includes(queryVal.toLowerCase()))
+        count += items.length
+        if (items.length) {
+          const list = el('div', 'list entries')
+          list.append(...items.map(entry))
+          main.append(list)
+        }
+      }
+      $('#total').textContent = count
+      if (!count)
+        main.append(
+          el(
+            'p',
+            'muted',
+            connected ? '暂无' + (page === 'agents' ? '匹配的会话' : pages[page][0]) : '正在连接…',
+          ),
+        )
+    }
+
     if (active) {
       const related = todo.filter((t) => t.id === active)
-      const wrap = $('#related')
-      if (related.length) {
-        const d = el('details')
-        d.open = !!wrap.querySelector('details')?.open
-        d.append(el('summary', '', '关联待办 · ' + related.length), ...related.map(entry))
-        wrap.replaceChildren(d)
-      } else wrap.replaceChildren()
+      const relatedSig = JSON.stringify([active, minuteBucket, related])
+      if (force || relatedSig !== lastRelatedSig) {
+        lastRelatedSig = relatedSig
+        const wrap = $('#related')
+        if (related.length) {
+          const d = el('details')
+          d.open = !!wrap.querySelector('details')?.open
+          d.append(el('summary', '', '关联待办 · ' + related.length), ...related.map(entry))
+          wrap.replaceChildren(d)
+        } else wrap.replaceChildren()
+      }
       const r = rows.find((r) => r.id === active)
-      if (r) updated(display(r))
+      if (r) {
+        const merged = display(r)
+        const activeSig = JSON.stringify(merged)
+        if (force || activeSig !== lastActiveSig) {
+          lastActiveSig = activeSig
+          updated(merged)
+        }
+      }
+    } else {
+      lastActiveSig = ''
+      lastRelatedSig = ''
     }
   }
   async function reload() {
@@ -377,7 +434,7 @@ export function board({ open, leave, settings, updated }) {
     x.required = true
     modal('记为待办', [x], '保存', async () => {
       data = await action('todo', { title: x.value, id })
-      render()
+      render(true)
       toast('已记为待办')
     })
   }
@@ -390,7 +447,7 @@ export function board({ open, leave, settings, updated }) {
         for (const v of choices) select.add(new Option(v.label, v.key))
         const apps = el('div', 'apps')
         let app
-        for (const a of ['Codex', 'Antigravity', 'Claude Code']) {
+        for (const a of PROVIDER_LIST) {
           const b = btn(a, '', () => {
             app = a
             for (const c of apps.children) c.classList.toggle('chosen', c === b)
@@ -457,11 +514,11 @@ export function board({ open, leave, settings, updated }) {
       ['删除会话', 'trash-2', () => edit('delete', r), 'red'],
     ])
   }
-  $('#query').oninput = render
+  $('#query').oninput = () => render(true)
   $('#search').onclick = () => {
     $('.search').hidden = !$('.search').hidden
     $('#query').value = ''
-    render()
+    render(true)
     $('#query').focus()
     $('.scroll').scrollTop = 0
   }
@@ -472,7 +529,7 @@ export function board({ open, leave, settings, updated }) {
   setInterval(() => {
     if (!document.hidden) reload()
   }, 12000)
-  render()
+  render(true)
   return {
     reload,
     todo,
@@ -481,7 +538,7 @@ export function board({ open, leave, settings, updated }) {
       active = id
       $('#board').hidden = !!id
       $('#detail').hidden = !id
-      render()
+      render(true)
     },
     update(list) {
       connected = !!list

@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { createRequire } from 'node:module'
 import { createBridge } from './bridge.js'
+import { LiveError } from './errors.js'
 
 export const inject = ['connection']
 const base = '/api/shepherd-live/'
@@ -27,6 +28,9 @@ const sprite = names
   .join('')
 const assets = {
   panel: local('index.html'),
+  'providers.js': local('providers.js'),
+  'transport.js': local('transport.js'),
+  'composer.js': local('composer.js'),
   'model.js': local('model.js'),
   'board.js': local('board.js'),
   'chat.js': local('chat.js'),
@@ -48,6 +52,32 @@ const headers = {
   'referrer-policy': 'no-referrer',
   'content-security-policy':
     "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src blob: data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
+}
+
+const QUIET_CODES = new Set([
+  'stale_turn',
+  'stale_prompt',
+  'writer_busy',
+  'writer_missing',
+  'seq_mismatch',
+  'invalid_input',
+  'invalid_name',
+  'invalid_size',
+  'invalid_attachment',
+  'invalid_todo',
+  'confirm_mismatch',
+  'layout_changed',
+  'session_not_found',
+  'session_changed',
+  'core_closed',
+])
+
+function logFailure(op, subOp, error) {
+  const code = error instanceof LiveError ? error.code : 'internal_error'
+  if (process.env.SHEPHERD_DEBUG === '1' || !QUIET_CODES.has(code)) {
+    // Log only structured diagnostic metadata; never log user text, attachments, or tickets.
+    console.warn('[shepherd-live]', op, subOp || '-', code, error?.message || '')
+  }
 }
 
 function stream(request, bridge, body) {
@@ -89,8 +119,9 @@ function stream(request, bridge, body) {
             channel = s
             if (done) s.close()
           })
-          .catch(() => {
-            emit({ error: true })
+          .catch((err) => {
+            logFailure('stream', body?.control ? 'control' : body?.id ? 'observe' : 'watch', err)
+            emit({ error: err instanceof LiveError ? err.code : true })
             close()
           })
       },
@@ -164,6 +195,7 @@ export function apply(ctx, config = {}) {
         return new Response(null, { status: 403 })
       }
       let receipt
+      let subOp
       try {
         const chunks = []
         let n = 0
@@ -174,6 +206,7 @@ export function apply(ctx, config = {}) {
           chunks.push(b)
         }
         const body = JSON.parse(Buffer.concat(chunks))
+        subOp = body?.op
         if (op === 'preview') {
           const image = await bridge.preview(body.id)
           return image
@@ -193,7 +226,7 @@ export function apply(ctx, config = {}) {
             !/^[0-9a-f]{32}$/.test(body.requestId) ||
             receipts.has(body.requestId)
           )
-            return new Response(null, { status: 409 })
+            return Response.json({ error: 'duplicate_request' }, { status: 409, headers })
           receipt = { state: 'pending', expires: Date.now() + 180000 }
           for (const [id, old] of receipts)
             if (old.expires <= Date.now() || receipts.size >= 512) receipts.delete(id)
@@ -209,8 +242,14 @@ export function apply(ctx, config = {}) {
         if (receipt) receipt.state = 'submitted'
         return new Response(null, { status: 204 })
       } catch (error) {
-        if (receipt) receipt.state = error.pasted ? 'pasted' : op === 'input' ? 'refused' : 'unknown'
-        return new Response(null, { status: 409 })
+        const code = error instanceof LiveError ? error.code : 'internal_error'
+        const status = error instanceof LiveError && error.status ? error.status : 409
+        if (receipt) {
+          receipt.state = error.pasted ? 'pasted' : error.stage || (op === 'input' ? 'refused' : 'unknown')
+          receipt.code = code
+        }
+        logFailure(op, subOp, error)
+        return Response.json({ error: code }, { status, headers })
       }
     })
   }
