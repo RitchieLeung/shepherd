@@ -12,6 +12,7 @@ const terminal = {
   address: 'remote/t8',
   pid: 10,
   turn: 9,
+  labels: { 'herdr.seen': '9' },
   status: { state: 'done' },
   status_ms: 12345678,
   foreground: { name: 'codex', pid: 12, cwd: '/project', argv: ['codex', 'resume', 'example'] },
@@ -31,6 +32,7 @@ test('history uses native evidence before requesting any terminal text', async (
         assert.equal(input.screen, undefined)
         assert.equal(input.changed, terminal.status_ms)
         assert.equal(input.turn, terminal.turn)
+        assert.equal(input.seen, true)
         return response({ items: [] })
       },
     }
@@ -60,4 +62,8 @@ test('only unresolved Codex bindings request the viewport, never stitched scroll
 
 test('Linux identifies live threads even when Core lacks the foreground and /proc/pid/fd is restricted', () => {
   execFileSync('python3', ['-I', '-B', 'test/lock_cases.py'], { timeout: 12000 })
+})
+
+test('macOS shared Codex daemon binds short replies to the connected window, rejects ambiguous roots', () => {
+  execFileSync('python3', ['-I', '-B', 'test/daemon_cases.py'], { timeout: 12000 })
 })

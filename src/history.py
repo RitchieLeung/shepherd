@@ -384,6 +384,118 @@ def completed_turn(path, changed):
     return False
 
 
+def tui_start_ms(files, root):
+    # Only stat the foreground TUI's original log. Its contents are private
+    # and its UUID identifies the client process, not the conversation.
+    logs = [
+        path
+        for path in files
+        if path.parent == root / "log/tui"
+        and path.name.endswith(".1.log")
+        and valid(path.name[:-6])
+    ]
+    if len(logs) == 1:
+        birth = getattr(safe(logs[0], root).stat(), "st_birthtime", None)
+        if birth:
+            return round(birth * 1000)
+
+
+def connected_writers(pid, root):
+    """Find the daemon's writers only if it is this TUI's Unix socket peer."""
+    info = safe(root / "app-server-daemon/daemon.pid", root)
+    daemon = json.loads(info.read_bytes())["pid"]
+    check(type(daemon) is int and daemon > 0 and daemon != pid)
+    out = subprocess.check_output(
+        ["/usr/sbin/lsof", "-nP", "-p", f"{pid},{daemon}", "-Fpcftdn"], timeout=2
+    )
+    peers, sockets, writers = set(), set(), set()
+    owner = kind = device = None
+    for line in out.decode().splitlines():
+        field, value = line[:1], line[1:]
+        if field == "p":
+            owner = int(value)
+        elif field == "c":
+            check(value == "codex")
+        elif field == "f":
+            kind = device = None
+        elif field == "t":
+            kind = value
+        elif field == "d":
+            device = value
+        elif field == "n" and kind == "unix":
+            if owner == pid and value.startswith("->0x"):
+                peers.add(value[2:])
+            elif owner == daemon and device:
+                sockets.add(device)
+        elif field == "n" and owner == daemon and kind == "REG":
+            path = Path(value)
+            if (
+                path.parent == root / "thread-writer-locks"
+                and path.suffix == ".lock"
+                and valid(path.stem)
+            ):
+                writers.add(path.stem)
+    check(peers & sockets and 0 < len(writers) <= 512)
+    return writers
+
+
+def daemon_thread(conn, root, cwd, files, resume, q):
+    """A socket identifies a server, never a thread. Require independent evidence."""
+    try:
+        changed = q.get("changed")
+        check(isinstance(changed, int) and changed > 0)
+        writers = connected_writers(q["pid"], root)
+        marks = ",".join("?" for _ in writers)
+        rows = conn.execute(
+            f"select id,rollout_path,cwd,source,archived,updated_at_ms from threads where id in ({marks})",
+            tuple(writers),
+        ).fetchall()
+        # /new may already hold a writer before registering the new thread.
+        check(len(rows) == len(writers))
+        roots = [
+            r for r in rows if r[2] == cwd and r[3] in ("cli", "vscode") and not r[4]
+        ]
+        # With several primary writers, require a unique completion in
+        # addition to the client's own launch. Never pick the newest thread.
+        if len(roots) > 1:
+            check(q["state"] == "done")
+            roots = [r for r in roots if abs(r[5] - changed) <= 1000]
+        (row,) = roots
+        sid, raw = row[:2]
+        if resume is not None:
+            check(valid(resume) and resume == sid)
+        else:
+            launch = tui_start_ms(files, root)
+            check(launch is not None)
+            # Include other processes, even those not sharing this daemon.
+            starts = conn.execute(
+                "select id from threads where cwd=? and source in ('cli','vscode') "
+                "and originator='codex-tui' and created_at_ms between ? and ? limit 2",
+                (cwd, launch - 1000, launch + 1000),
+            ).fetchall()
+            check(starts == [(sid,)])
+        path = safe(Path(raw), root / "sessions")
+        check(path.name.endswith(sid + ".jsonl"))
+        if q["state"] == "working":
+            check(started_turn(path, changed))
+        elif q["state"] == "done":
+            check(completed_turn(path, changed))
+        else:
+            # Marking a turn as seen replaces Core's completion timestamp.
+            check(q["state"] == "idle" and q.get("seen") and q.get("turn", 0) > 0)
+            check(row[5] <= changed + 1000 and completed_turn(path, row[5]))
+        return path
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        sqlite3.Error,
+        subprocess.SubprocessError,
+    ):
+        return None
+
+
 def codex(cwd, files, resume, q):
     root = home / ".codex"
     direct = {
@@ -438,6 +550,11 @@ def codex(cwd, files, resume, q):
                     path = resolve(*candidates[0])
                     if completed_turn(path, changed):
                         return path, indexed(path, 2**60)
+
+        if not direct and sys.platform == "darwin" and q.get("pid"):
+            path = daemon_thread(conn, root, cwd, files, resume, q)
+            if path:
+                return path, indexed(path, 2**60)
 
         # Last resort: compare only provider messages, never classify VT rows.
         if "screen" not in q:

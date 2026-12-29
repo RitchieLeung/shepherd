@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-shepherd-live",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "description": "Shepherd Live 牧羊人 · 通过 Herdr Core 在 DSH Web 管理 Codex、Antigravity 和 Claude Code 会话",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {

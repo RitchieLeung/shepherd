@@ -14,6 +14,7 @@ export async function history(core, t, app, { before, key } = {}) {
     cwd: fg?.cwd || t.cwd,
     resume: fg?.argv?.[1] === 'resume' ? fg.argv.at(-1) : null,
     turn: t.turn,
+    seen: t.turn > 0 && t.labels?.['herdr.seen'] === String(t.turn),
     state: t.status?.state,
     changed: t.status_ms,
     before: before || null,
