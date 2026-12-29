@@ -13,6 +13,7 @@ from pathlib import Path
 from contextlib import closing
 
 home = Path.home()
+procfs = Path("/proc")
 
 
 def check(ok):
@@ -45,6 +46,47 @@ def db(p, root):
     return closing(conn)
 
 
+def held_locks(pid, folder):
+    """Match a live whole-file writer to a provider lock by device and inode."""
+    owned = set()
+    try:
+        with (procfs / "locks").open() as table:
+            for line in table:
+                fields = line.split()
+                if (
+                    len(fields) != 8
+                    or fields[1:5] != ["FLOCK", "ADVISORY", "WRITE", str(pid)]
+                    or fields[6:] != ["0", "EOF"]
+                ):
+                    continue
+                try:
+                    major, minor, ino = fields[5].split(":")
+                    owned.add((int(major, 16), int(minor, 16), int(ino)))
+                except ValueError:
+                    continue
+        if not owned or folder.resolve() != folder:
+            return set()
+        result = set()
+        for path in folder.glob("*.lock"):
+            if not valid(path.stem):
+                continue
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                continue
+            if (
+                st.st_uid == os.getuid()
+                and st.st_nlink == 1
+                and (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) in owned
+                and path.is_file()
+                and not path.is_symlink()
+            ):
+                result.add(path)
+        return result
+    except OSError:
+        return set()
+
+
 def proc(q):
     pid = q["pid"]
     cwd = q["cwd"]
@@ -63,19 +105,21 @@ def proc(q):
         check(Path(cwd) in paths)
     else:
         if not pid:
-            check(q["app"] == "Codex")
+            name = {"Codex": "codex", "Antigravity": "agy", "Claude Code": "claude"}[
+                q["app"]
+            ]
             ids, matches = [q["root"]], []
             for n in ids:
-                d = Path("/proc", str(n))
+                d = procfs / str(n)
                 check(d.stat().st_uid == os.getuid() and len(ids) < 48)
-                if (d / "comm").read_text().strip() == "codex":
+                if (d / "comm").read_text().strip() == name:
                     matches.append(n)
                 else:
                     ids.extend(
                         map(int, (d / "task" / str(n) / "children").read_text().split())
                     )
             (pid,) = matches
-        d = Path("/proc", str(pid))
+        d = procfs / str(pid)
         check(d.stat().st_uid == os.getuid())
         if q["app"] == "Codex":
             args = (d / "cmdline").read_bytes().rstrip(b"\0").decode().split("\0")
@@ -83,13 +127,28 @@ def proc(q):
                 resume = args[-1]
         try:
             cwd = os.readlink(d / "cwd")
-            for f in (d / "fd").iterdir():
-                try:
-                    paths.append(Path(os.readlink(f)))
-                except OSError:
-                    pass
         except PermissionError:
-            cwd = os.readlink(Path("/proc", str(q["root"]), "cwd"))
+            # Core may know only the parent shell. Its cwd is not the CLI's.
+            cwd = None
+        if q["app"] != "Claude Code":
+            folder = (
+                home / ".codex/thread-writer-locks"
+                if q["app"] == "Codex"
+                else home / ".gemini/antigravity-cli/presence"
+            )
+            if cwd is not None:
+                try:
+                    for f in (d / "fd").iterdir():
+                        try:
+                            paths.append(Path(os.readlink(f)))
+                        except OSError:
+                            pass
+                except PermissionError:
+                    pass
+            if not any(p.parent == folder and p.suffix == ".lock" for p in paths):
+                paths = held_locks(pid, folder)
+            if not paths and cwd is None:
+                cwd = q["cwd"]
     return pid, cwd, set(paths), resume
 
 
@@ -478,15 +537,12 @@ def history(q):
             safe(root / "sessions" / (str(pid) + ".json"), root).read_bytes()
         )
         sid = info["sessionId"]
-        check(valid(sid) and info["pid"] == pid and info["cwd"] == cwd)
-        if sys.platform == "linux" and info.get("procStart") is not None:
-            check(
-                str(info["procStart"])
-                == Path("/proc", str(pid), "stat")
-                .read_text()
-                .rsplit(")", 1)[1]
-                .split()[19]
-            )
+        check(valid(sid) and info["pid"] == pid)
+        has_start = sys.platform == "linux" and info.get("procStart") is not None
+        check(has_start if cwd is None else info["cwd"] == cwd)
+        if has_start:
+            stat = (procfs / str(pid) / "stat").read_text()
+            check(str(info["procStart"]) == stat.rsplit(")", 1)[1].split()[19])
         (path,) = (root / "projects").glob("*/" + sid + ".jsonl")
         safe(path, root / "projects")
     else:

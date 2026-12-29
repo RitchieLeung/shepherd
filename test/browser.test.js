@@ -94,3 +94,55 @@ test('scrolling a mouse-enabled terminal never types into the shared CLI', async
   await p.waitForTimeout(250)
   assert.equal(writes.map((w) => w.text).join(''), 'x')
 })
+
+test('session toolbar stays compact and reachable with long names and terminal controls', async (t) => {
+  const box = sandbox(t)
+  box.lab('codex')
+  const base = await web(t, box.socket)
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const p = await browser.newPage()
+  await p.goto(base + 'panel')
+  await p.locator('.agent').first().click()
+  await p.locator('#promptScreen').waitFor()
+  for (const mode of ['read', 'raw']) {
+    await p.locator('#' + mode).click()
+    if (mode === 'raw') {
+      await p.locator('#control').click()
+      await p.locator('#fit').waitFor()
+    }
+    for (const width of [1440, 840, 721, 720, 640, 600, 390, 320]) {
+      await p.setViewportSize({ width, height: 800 })
+      const { height, available, nameWidth, clipped } = await p.evaluate(() => {
+        const get = (id) => document.getElementById(id)
+        get('name').textContent = '很长的会话名'.repeat(20)
+        const bounds = get('detail').getBoundingClientRect()
+        const height = get('stage').getBoundingClientRect().top - bounds.top
+        const clipped = [
+          'back',
+          'state',
+          'read',
+          'raw',
+          'control',
+          'fit',
+          'history',
+          'refresh',
+          'find',
+          'more',
+        ]
+          .map(get)
+          .filter((el) => {
+            const r = el.getBoundingClientRect()
+            return (
+              r.width && (r.left < bounds.left || r.right > bounds.right || r.top < 0 || r.bottom > height)
+            )
+          })
+          .map((el) => el.id)
+        return { height, available: bounds.width, nameWidth: get('name').clientWidth, clipped }
+      })
+      assert.ok(height <= (available >= 640 ? 56 : 86), mode + ' ' + width + ' height ' + height)
+      assert.ok(nameWidth >= 68, mode + ' ' + width + ' title ' + nameWidth)
+      assert.deepEqual(clipped, [])
+    }
+  }
+})

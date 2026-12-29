@@ -15,3 +15,6 @@ test-results/
 __pycache__/
 *.pyc
 /AGENTS.md
+
+# Local handoff notes
+/docs/local/

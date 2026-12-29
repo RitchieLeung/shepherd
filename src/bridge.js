@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { submissionKey, compactActivity } from '../public/model.js'
 import { actions, reference } from './actions.js'
+import { imagePreviews } from './previews.js'
 import { history } from './history.js'
 import { basename, dirname, join } from 'node:path'
 import { connect } from './core.js'
@@ -57,6 +58,7 @@ function assert(ok) {
 
 export function createBridge(path, dir = join(dirname(path), 'shepherd-live')) {
   const board = actions(project, dir)
+  const previews = imagePreviews()
   const clients = new Set(),
     writers = new Map(),
     observers = new Map()
@@ -313,6 +315,7 @@ export function createBridge(path, dir = join(dirname(path), 'shepherd-live')) {
         const h = await history(c, t, project(t).app, b)
         const live = await c.call('terminal.get', { terminal })
         assert(project(live)?.id === b.id && live.foreground?.pid === t.foreground?.pid)
+        if (h?.items) previews.grant(h.items, project(t).remote)
         return h
       }
       assert(b.turn === t.turn)
@@ -351,6 +354,7 @@ export function createBridge(path, dir = join(dirname(path), 'shepherd-live')) {
   }
   return {
     action,
+    preview: previews.read,
     open,
     input,
     close() {

@@ -48,19 +48,19 @@
         <button id="back" aria-label="返回会话列表" data-icon="chevron-left"></button> <span id="app"></span>
         <div class="identity"><strong id="name"></strong><small id="meta"></small></div>
         <div id="state"></div>
+        <div class="bar">
+          <div class="switch">
+            <button id="read" aria-pressed="true">对话</button
+            ><button id="raw" aria-pressed="false">终端</button>
+          </div>
+          <button id="control" hidden disabled>接管输入</button>
+          <button id="fit" hidden title="调整共享终端尺寸，桌面也会变化">适配</button>
+          <button id="history" data-icon="history" aria-label="加载更早的消息"></button>
+          <button id="refresh" data-icon="refresh-cw" aria-label="刷新会话"></button>
+        </div>
         <button id="find" aria-label="搜索对话" data-icon="search"></button
         ><button id="more" data-icon="ellipsis" aria-label="会话操作"></button>
       </header>
-      <div class="bar">
-        <div class="switch">
-          <button id="read" aria-pressed="true">对话</button
-          ><button id="raw" aria-pressed="false">终端</button>
-        </div>
-        <button id="control" hidden disabled>接管输入</button>
-        <button id="fit" hidden title="调整共享终端尺寸，桌面也会变化">适配</button>
-        <button id="history" data-icon="history" aria-label="加载更早的消息"></button>
-        <button id="refresh" data-icon="refresh-cw" aria-label="刷新会话"></button>
-      </div>
       <div id="finder" class="row" hidden>
         <input type="search" placeholder="搜索已加载的消息" /><span></span
         ><button data-icon="arrow-up" aria-label="上一条"></button

@@ -1,9 +1,77 @@
 import MarkdownIt from './markdown.js'
-import { $, el, btn, action, toast } from './board.js'
-const md = MarkdownIt({ html: false, linkify: true, breaks: true })
-md.validateLink = (url) => /^https?:\/\//i.test(url)
-md.renderer.rules.image = (tokens, i) => md.utils.escapeHtml(tokens[i].content || '图片')
-function bubble(m) {
+import { $, el, btn, action, post, toast } from './board.js'
+import { conversationMarkdown, localPath } from './links.js'
+const md = conversationMarkdown(MarkdownIt)
+md.renderer.rules.link_open = (tokens, i, options, env, renderer) => {
+  const token = tokens[i]
+  if (localPath(token.attrGet('href'))) token.attrs[token.attrIndex('href')][0] = 'data-file'
+  return renderer.renderToken(tokens, i, options)
+}
+md.renderer.rules.image = (tokens, i) => {
+  const src = tokens[i].attrGet('src')
+  const label = md.utils.escapeHtml(tokens[i].content || '图片')
+  return localPath(src) ? '<span data-file="' + md.utils.escapeHtml(src) + '">' + label + '</span>' : label
+}
+
+async function preview(title, path, id, signal) {
+  const dialog = el('dialog', 'filePreview')
+  const dismiss = () => dialog.close()
+  dialog.setAttribute('aria-label', title)
+  const header = el('div', 'row')
+  const close = btn('', 'x', dismiss)
+  close.setAttribute('aria-label', '关闭预览')
+  header.append(el('strong', 'grow', title), close)
+  const body = el('div', 'picture', id ? '正在加载图片…' : '')
+  const copy = btn('复制路径', 'copy', async () => {
+    try {
+      await navigator.clipboard.writeText(path)
+      copy.textContent = '已复制'
+    } catch {
+      copy.textContent = '请手动复制'
+    }
+  })
+  const footer = el('div', 'row')
+  const filename = el('small', 'grow', path)
+  filename.title = path
+  footer.append(filename, copy)
+  dialog.append(header, body, footer)
+  const request = new AbortController()
+  let url
+  signal.addEventListener('abort', dismiss, { once: true })
+  dialog.onclose = () => {
+    signal.removeEventListener('abort', dismiss)
+    request.abort()
+    if (url) URL.revokeObjectURL(url)
+    dialog.remove()
+  }
+  dialog.onclick = (e) => {
+    if (e.target === dialog) dialog.close()
+  }
+  document.body.append(dialog)
+  dialog.showModal()
+  if (!id) return
+  try {
+    const blob = await (await post('preview', { id }, request.signal)).blob()
+    if (!dialog.open) return
+    const image = el('img')
+    image.alt = title
+    image.src = url = URL.createObjectURL(blob)
+    await image.decode()
+    if (!dialog.open) return
+    const zoom = btn('', '', () =>
+      zoom.setAttribute('aria-pressed', String(zoom.getAttribute('aria-pressed') !== 'true')),
+    )
+    zoom.setAttribute('aria-label', '原图大小')
+    zoom.setAttribute('aria-pressed', 'false')
+    zoom.append(image)
+    filename.textContent = path.split('/').pop()
+    body.replaceChildren(zoom)
+  } catch {
+    if (dialog.open) body.textContent = '图片不可用或链接已过期，请刷新会话后重试。'
+  }
+}
+
+function bubble(m, signal) {
   if (m.role === 'compact') return el('article', 'compaction', m.text)
   const item = el('article', m.role === 'assistant' ? 'assistant' : 'user')
   if (m.role !== 'assistant') {
@@ -11,6 +79,15 @@ function bubble(m) {
     return item
   }
   item.innerHTML = md.render(m.text)
+  for (const link of item.querySelectorAll('[data-file]')) {
+    if (link.parentElement.closest('a')) continue
+    const href = link.dataset.file
+    const path = localPath(href)
+    const label = link.textContent || path.split('/').pop() || path
+    const button = btn(label, '', () => preview(label, path, m.previews?.[href], signal), 'fileLink')
+    button.title = path
+    link.replaceWith(button)
+  }
   for (const a of item.querySelectorAll('a')) {
     a.target = '_blank'
     a.rel = 'noopener noreferrer'
@@ -136,11 +213,12 @@ export function chat(v, id) {
       const fresh = document.createDocumentFragment()
       for (const m of h.items) {
         const old = nodes.get(m.id)
-        if (old?.text === m.text) continue
-        const node = bubble(m)
+        const previews = JSON.stringify(m.previews)
+        if (old?.text === m.text && old.previews === previews) continue
+        const node = bubble(m, v.abort.signal)
         if (old) old.node.replaceWith(node)
         else fresh.append(node)
-        nodes.set(m.id, { node, text: m.text })
+        nodes.set(m.id, { node, text: m.text, previews })
       }
       if (older) content.prepend(fresh)
       else content.append(fresh)

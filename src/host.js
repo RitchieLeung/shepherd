@@ -30,6 +30,7 @@ const assets = {
   'model.js': local('model.js'),
   'board.js': local('board.js'),
   'chat.js': local('chat.js'),
+  'links.js': local('links.js'),
   'prompt.js': local('prompt.js'),
   'markdown.js': join(
     dirname(createRequire(import.meta.url).resolve('markdown-it')),
@@ -147,7 +148,7 @@ export function apply(ctx, config = {}) {
   // A dropped HTTP response must not cause the browser to paste twice.
   // Keep only the outcome, never the input, files or writer ticket.
   const receipts = new Map()
-  for (const op of ['stream', 'input', 'action']) {
+  for (const op of ['stream', 'input', 'action', 'preview']) {
     route(op, 'POST', async (request) => {
       const h = request.headers
       try {
@@ -168,11 +169,17 @@ export function apply(ctx, config = {}) {
         let n = 0
         for await (const b of request.body) {
           n += b.byteLength
-          if (n > (op === 'stream' ? 1024 : op === 'action' ? 120000 : 12 * 1024 * 1024))
+          if (n > (op === 'stream' || op === 'preview' ? 1024 : op === 'action' ? 120000 : 12 * 1024 * 1024))
             return new Response(null, { status: 413 })
           chunks.push(b)
         }
         const body = JSON.parse(Buffer.concat(chunks))
+        if (op === 'preview') {
+          const image = await bridge.preview(body.id)
+          return image
+            ? new Response(image.data, { headers: { ...headers, 'content-type': image.type } })
+            : new Response(null, { status: 404, headers })
+        }
         if (op === 'action' && body.op === 'receipt') {
           const record = receipts.get(body.requestId)
           return Response.json(record && record.expires > Date.now() ? record : null, { headers })

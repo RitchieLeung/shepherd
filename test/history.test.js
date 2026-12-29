@@ -57,3 +57,7 @@ test('only unresolved Codex bindings request the viewport, never stitched scroll
   assert.deepEqual(await history(core, terminal, 'Codex'), { items: [] })
   assert.deepEqual(calls, ['machine.exec', 'terminal.read', 'machine.exec'])
 })
+
+test('Linux identifies live threads even when Core lacks the foreground and /proc/pid/fd is restricted', () => {
+  execFileSync('python3', ['-I', '-B', 'test/lock_cases.py'], { timeout: 12000 })
+})

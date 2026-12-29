@@ -15,7 +15,7 @@ npm ci
 npm pack
 ```
 
-1. 在 DSH Web 的 profile 目录中，用该 profile 的包管理器安装生成的插件包，例如 `pnpm add /absolute/path/dsh-plugin-shepherd-live-0.2.7.tgz`。
+1. 在 DSH Web 的 profile 目录中，用该 profile 的包管理器安装生成的插件包，例如 `pnpm add /absolute/path/dsh-plugin-shepherd-live-0.2.10.tgz`。
 2. 在 profile 的 `package.json` 中，将 `dsh-plugin-shepherd-live` 加入 `dsh.profile.bundles` 数组。包已包含 Cordis 补丁，只需注册一次。
 3. 确认 DSH 可以访问 Herdr Core 的 socket。默认路径为 `~/.local/state/herdr-core/default/default.sock`，可用 `HC_SOCKET` 指定其他路径。重载 DSH Web 后，从侧栏打开「牧羊人 Live」。
 
