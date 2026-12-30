@@ -1,6 +1,6 @@
 import { $, el, icon, btn, action, toast } from './board.js'
 import { stage, commands, submissionKey } from './model.js'
-import { ALLOWED_ATTACHMENT_EXTS } from './providers.js'
+import { ALLOWED_ATTACHMENT_EXTS, providerByApp } from './providers.js'
 import { releaseWriter, submitOnce } from './transport.js'
 
 const drafts = new Map()
@@ -89,7 +89,7 @@ export function createComposer({
     box.querySelector('.chosen')?.scrollIntoView({ block: 'nearest' })
   }
 
-  async function submit(command, steer = false) {
+  async function submit(command, alternate = false) {
     const v = getActive()
     const row = getCurrent()
     const reading = isReading()
@@ -115,7 +115,12 @@ export function createComposer({
       working ||
       firstPrompt ||
       row.state === 'done'
-    const delivery = working ? (steer ? 'steer' : 'queue') : 'send'
+    const provider = providerByApp(row.app)
+    const delivery = working
+      ? alternate
+        ? provider?.workingAlternate || 'steer'
+        : provider?.workingDefault || 'queue'
+      : 'send'
     const sendFiles = media && reading
     if (sendFiles && (v.attention || v.peek || !v.term.modes.bracketedPasteMode)) {
       return notice(

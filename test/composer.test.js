@@ -60,7 +60,10 @@ for (const state of ['done', 'working']) {
       await send.click()
       await p.waitForFunction(() => document.images.length === 0)
       assert.equal(requests.length, 1)
-      assert.equal(requests.shift().delivery, state === 'working' ? 'queue' : 'send')
+      assert.equal(
+        requests.shift().delivery,
+        state === 'working' ? (app === 'Codex' ? 'steer' : 'queue') : 'send',
+      )
       assert.equal(await p.locator('#keys').isVisible(), false)
       assert.equal(await p.locator('.echo').isVisible(), false)
       assert.equal(await p.locator('#notice').isVisible(), false)

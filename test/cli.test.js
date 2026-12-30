@@ -428,3 +428,63 @@ test('real Codex /new outside Git clears the old reader without forcing a reconn
   assert.equal(await p.locator('#keys').isVisible(), false)
   assert.deepEqual([sent, views], [1, 1])
 })
+
+test(
+  'real Codex working mode sends Enter immediately like Herdr and uses Ctrl+Enter to queue',
+  { timeout: 30000 },
+  async (t) => {
+    let release
+    const hold = new Promise((resolve) => (release = resolve))
+    const server = createServer(async (req, res) => {
+      for await (const chunk of req) void chunk
+      if (!req.url.endsWith('/responses')) return res.writeHead(404).end()
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const response = { id: 'resp_hold', object: 'response', status: 'in_progress', output: [] }
+      res.write(
+        'event: response.created\ndata: ' + JSON.stringify({ type: 'response.created', response }) + '\n\n',
+      )
+      await hold
+      res.end()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(() => {
+      release()
+      server.closeAllConnections()
+      server.close()
+    })
+    const { box } = offlineCodex(t, server.address().port)
+    const base = await web(t, box.socket)
+    const browser = await chromium.launch()
+    t.after(() => browser.close())
+    const p = await browser.newPage()
+    p.setDefaultTimeout(7000)
+    await p.goto(base + 'panel')
+    await p.locator('.agent').click()
+    await p.locator('#draft').waitFor()
+    await p.locator('#draft').fill('先开始处理')
+    await p.locator('#draft').press('Enter')
+    await p.locator('#state', { hasText: '正在工作' }).waitFor()
+    await p.locator('#hint', { hasText: 'Enter 直接发送' }).waitFor()
+
+    // Default Enter while working steers immediately (not queued behind Queued follow-up inputs).
+    await p.locator('#draft').fill('立刻补充这条')
+    await p.locator('#draft').press('Enter')
+    await p.waitForFunction(
+      () =>
+        !document.querySelector('#draft').value &&
+        document.querySelector('.xterm-rows').textContent.includes('立刻补充这条') &&
+        !document.querySelector('.xterm-rows').textContent.includes('Queued follow-up inputs'),
+    )
+
+    // Ctrl+Enter while working queues the message with Tab.
+    await p.locator('#draft').fill('等这轮完了再看')
+    await p.locator('#draft').press('Control+Enter')
+    await p.waitForFunction(
+      () =>
+        !document.querySelector('#draft').value &&
+        document.querySelector('.xterm-rows').textContent.includes('Queued follow-up inputs') &&
+        document.querySelector('.xterm-rows').textContent.includes('等这轮完了再看'),
+    )
+  },
+)

@@ -696,8 +696,8 @@ $('#add').onclick = (e) => {
       reading &&
       (draft.value.trim() || active.images.length) &&
       !draft.value.startsWith('/') && [
-        provider?.steerLabel || '插队发送',
-        'zap',
+        provider?.alternateLabel || '插队发送',
+        provider?.alternateIcon || 'zap',
         () => composer.submit(undefined, true),
       ],
     [

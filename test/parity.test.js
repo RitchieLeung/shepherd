@@ -157,7 +157,7 @@ test('structured chat renders Markdown, holds position when prepending, keeps pe
   assert.deepEqual(errors, [])
 })
 
-test('three CLI working modes use their own queue and alternate keys and no automatic retries', async (t) => {
+test('three CLI working modes match native Enter default and alternate keys with no automatic retries', async (t) => {
   const box = sandbox(t)
   for (const app of ['codex', 'antigravity', 'claude-code'])
     box.run(
@@ -176,7 +176,7 @@ test('three CLI working modes use their own queue and alternate keys and no auto
   })
   await p.goto(base + 'panel')
   for (const [app, normal, alternate] of [
-    ['Codex', '\t', '\r'],
+    ['Codex', '\r', '\t'],
     ['Claude Code', '\r', '\x1b[13;5u'],
     ['Antigravity', '\r', '\x1bm'],
   ]) {
