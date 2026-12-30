@@ -488,3 +488,27 @@ test(
     )
   },
 )
+
+test(
+  'real Codex bang-prefixed local shell command shows hint and renders command + output in chat',
+  { timeout: 30000 },
+  async (t) => {
+    const { box } = offlineCodex(t)
+    const base = await web(t, box.socket)
+    const browser = await chromium.launch()
+    t.after(() => browser.close())
+    const p = await browser.newPage()
+    p.setDefaultTimeout(7000)
+    await p.goto(base + 'panel')
+    await p.locator('.agent').click()
+    await p.locator('#draft').waitFor()
+    await p.locator('#draft').fill('!echo bang-visible-42')
+    await p.locator('#hint.warn', { hasText: '本地终端命令' }).waitFor()
+    await p.locator('#draft').press('Enter')
+    await p.locator('article.shell', { hasText: 'echo bang-visible-42' }).waitFor()
+    await p.locator('article.shell pre.shellOut', { hasText: 'bang-visible-42' }).waitFor()
+    await p.locator('#draft').fill('!nonexistent_cmd_shepherd_999')
+    await p.locator('#draft').press('Enter')
+    await p.locator('article.shell.failed', { hasText: '退出码 127' }).waitFor()
+  },
+)

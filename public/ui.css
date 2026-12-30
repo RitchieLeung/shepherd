@@ -561,6 +561,56 @@ h1 {
   margin-left: auto;
   white-space: pre-wrap;
 }
+.messages .shell {
+  border: 1px solid #e1e3ee;
+  border-left: 3px solid #6b7290;
+  border-radius: 12px;
+  background: #f7f8fc;
+  padding: 10px 13px;
+}
+.messages .shell.failed {
+  border-color: #f0d2d0;
+  border-left-color: #d94c4c;
+  background: #fdf6f6;
+}
+.messages .shellHead {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 0.92em;
+  color: #363b52;
+}
+.messages .shellHead .icon {
+  width: 15px;
+  height: 15px;
+  margin-top: 5px;
+  flex-shrink: 0;
+  color: #6b7290;
+}
+.messages .shell.failed .shellHead .icon {
+  color: #c93b3b;
+}
+.messages .shellHead code {
+  background: none;
+  padding: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.messages .shellOut {
+  margin: 8px 0 0;
+  padding: 9px 11px;
+  font-size: 0.88em;
+  line-height: 1.55;
+  background: #eff1f7;
+  border-radius: 8px;
+  max-height: 280px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.messages .shell.failed .shellOut {
+  background: #f9ecec;
+  color: #7c2424;
+}
 .messages :is(h1, h2, h3, h4) {
   margin: 15px 0 9px;
   letter-spacing: 0;
@@ -763,6 +813,10 @@ footer {
 #hint {
   font-size: 10px;
   color: #969bad;
+}
+#hint.warn {
+  color: #b45309;
+  font-weight: 600;
 }
 #send,
 #interrupt {

@@ -159,9 +159,13 @@ function updated(row) {
   $('#context').style.setProperty('--color', color(n))
   $('#actions').classList.toggle('attention', v.attention)
   $('#keysToggle').title = v.attention ? '处理终端提示' : '终端按键'
-  $('#hint').textContent = v.working
-    ? provider?.workingHint || 'Enter 排队 · ⌘ / Ctrl + Enter 插队'
-    : 'Enter 发送 · Shift + Enter 换行'
+  const bangHint = !v.blocked && draft.value.startsWith('!')
+  $('#hint').classList.toggle('warn', bangHint)
+  $('#hint').textContent = bangHint
+    ? '! 开头将作为本地终端命令执行（不发给模型）'
+    : v.working
+      ? provider?.workingHint || 'Enter 排队 · ⌘ / Ctrl + Enter 插队'
+      : 'Enter 发送 · Shift + Enter 换行'
   const wasHidden = $('#compose').hidden
   $('#compose').hidden = reading && v.blocked
   if (wasHidden && !$('#compose').hidden) composer.updateForm()

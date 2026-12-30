@@ -1,5 +1,5 @@
 import MarkdownIt from './markdown.js'
-import { $, el, btn, action, post, toast } from './board.js'
+import { $, el, btn, icon, action, post, toast } from './board.js'
 import { conversationMarkdown, localPath } from './links.js'
 const md = conversationMarkdown(MarkdownIt)
 md.renderer.rules.link_open = (tokens, i, options, env, renderer) => {
@@ -73,6 +73,22 @@ async function preview(title, path, id, signal) {
 
 function bubble(m, signal) {
   if (m.role === 'compact') return el('article', 'compaction', m.text)
+  if (m.role === 'shell') {
+    const item = el('article', 'shell')
+    const nl = m.text.indexOf('\n')
+    const headText = nl < 0 ? m.text : m.text.slice(0, nl)
+    const bodyText = nl < 0 ? '' : m.text.slice(nl + 1)
+    if (headText.startsWith('! ')) {
+      const head = el('div', 'shellHead')
+      head.append(icon('terminal'), el('code', '', headText))
+      if (/\(退出码 \d+\)$/.test(headText)) item.classList.add('failed')
+      item.append(head)
+      if (bodyText) item.append(el('pre', 'shellOut', bodyText))
+    } else {
+      item.append(el('pre', 'shellOut', m.text))
+    }
+    return item
+  }
   const item = el('article', m.role === 'assistant' ? 'assistant' : 'user')
   if (m.role !== 'assistant') {
     item.textContent = m.text

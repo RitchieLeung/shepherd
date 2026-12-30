@@ -4,6 +4,7 @@ from datetime import datetime
 import json
 import os
 import re
+import shlex
 import sys
 import sqlite3
 import subprocess
@@ -13,7 +14,7 @@ import unicodedata
 from pathlib import Path
 from contextlib import closing
 
-home = Path.home()
+home = Path.home().resolve()
 procfs = Path("/proc")
 
 
@@ -248,6 +249,57 @@ def compact_marker(start, end):
     return ["compact", label]
 
 
+def unwrap_shell_command(cmd, actions=None):
+    if isinstance(actions, list) and len(actions) == 1 and isinstance(actions[0], dict):
+        raw = actions[0].get("command") or actions[0].get("cmd")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    if isinstance(cmd, list) and cmd:
+        if len(cmd) >= 3 and isinstance(cmd[-2], str) and cmd[-2] in ("-c", "-lc"):
+            return str(cmd[-1]).strip()
+        return " ".join(str(x) for x in cmd).strip()
+    if isinstance(cmd, str):
+        s = cmd.strip()
+        try:
+            parts = shlex.split(s)
+            if len(parts) >= 3 and parts[-2] in ("-c", "-lc"):
+                return parts[-1].strip()
+        except ValueError:
+            pass
+        return s
+    return ""
+
+
+def format_user_shell(cmd, output=None, exit_code=None):
+    cmd = (cmd or "").strip()
+    if not cmd:
+        return None
+    head = f"! {cmd}"
+    if isinstance(exit_code, int) and exit_code != 0:
+        head += f"  (退出码 {exit_code})"
+    out = (output or "").strip("\r\n")
+    if out:
+        return ["shell", head + "\n" + out[:40000]]
+    return ["shell", head]
+
+
+def claude_bash_message(text):
+    m = re.fullmatch(r"\s*<bash-input>(.*?)</bash-input>\s*", text, re.S)
+    if m:
+        return format_user_shell(m.group(1))
+    if "<bash-stdout>" in text or "<bash-stderr>" in text:
+        chunks = []
+        for tag in ("bash-stdout", "bash-stderr"):
+            for part in re.findall(rf"<{tag}>(.*?)</{tag}>", text, re.S):
+                cleaned = part.strip("\r\n")
+                if cleaned:
+                    chunks.append(cleaned)
+        if chunks:
+            return ["shell", "\n".join(chunks)[:40000]]
+        return None
+    return False
+
+
 def message(e, app, sid):
     if app == "Claude Code":
         if (
@@ -281,6 +333,10 @@ def message(e, app, sid):
             if isinstance(parts, str)
             else "\n".join(x["text"] for x in parts if x.get("type") == "text")
         )
+        if role == "user":
+            bash = claude_bash_message(text)
+            if bash is not False:
+                return bash
         if text.startswith(
             ("<local-command-", "<command-", "<system-reminder>", "<task-notification>")
         ):
@@ -295,6 +351,11 @@ def message(e, app, sid):
         if item.get("type") == "ContextCompaction":
             return compact_marker(
                 payload.get("started_at_ms"), payload.get("completed_at_ms")
+            )
+        if item.get("type") == "CommandExecution" and item.get("source") == "user_shell":
+            cmd = unwrap_shell_command(item.get("command"), item.get("parsed_cmd"))
+            return format_user_shell(
+                cmd, item.get("aggregated_output"), item.get("exit_code")
             )
         role = {"AgentMessage": "assistant", "UserMessage": "user"}.get(
             item.get("type")
@@ -338,7 +399,9 @@ def indexed(path, end):
             )
             for n, kind, raw, start, finish in conn.execute(
                 f"SELECT rollout_ordinal,item_type,item_json,{timing} FROM thread_items "
-                "WHERE thread_id=? AND rollout_ordinal<? AND item_type IN ('userMessage','agentMessage','contextCompaction') "
+                "WHERE thread_id=? AND rollout_ordinal<? "
+                "AND (item_type IN ('userMessage','agentMessage','contextCompaction') "
+                "OR (item_type='commandExecution' AND json_extract(item_json,'$.source')='userShell')) "
                 "ORDER BY rollout_ordinal DESC",
                 (sid, end),
             ):
@@ -348,6 +411,18 @@ def indexed(path, end):
                     if not finish:
                         continue
                     role, text = compact_marker(start, finish)
+                elif kind == "commandExecution":
+                    if item.get("source") != "userShell":
+                        continue
+                    cmd = unwrap_shell_command(
+                        item.get("command"), item.get("commandActions")
+                    )
+                    shell_msg = format_user_shell(
+                        cmd, item.get("aggregatedOutput"), item.get("exitCode")
+                    )
+                    if not shell_msg:
+                        continue
+                    role, text = shell_msg
                 elif kind == "agentMessage":
                     role, text = "assistant", item["text"]
                 else:
@@ -666,7 +741,7 @@ def codex(cwd, files, resume, q):
             safe(p, root / "sessions")
             page = indexed(p, 2**60)
             for _, m in codex_messages(p, page):
-                if m[0] == "compact":
+                if m[0] in ("compact", "shell"):
                     continue
                 # TUI renders Markdown links [label](url) without showing the raw URL.
                 visible = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", m[1])

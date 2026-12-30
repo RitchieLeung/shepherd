@@ -234,6 +234,128 @@ with tempfile.TemporaryDirectory() as tmp:
     with (folder / (sid + ".jsonl")).open("a") as f:
         write(f, dict(type="system", subtype="compact_boundary", sessionId=sid))
     assert read("Claude Code")["items"][-1]["role"] == "compact"
+    with (folder / (sid + ".jsonl")).open("a") as f:
+        write(
+            f,
+            dict(
+                type="user",
+                sessionId=sid,
+                message=dict(role="user", content="<bash-input>1072 review</bash-input>"),
+            ),
+        )
+        write(
+            f,
+            dict(
+                type="user",
+                sessionId=sid,
+                message=dict(
+                    role="user",
+                    content="<bash-stdout></bash-stdout><bash-stderr>command not found: 1072</bash-stderr>",
+                ),
+            ),
+        )
+        write(
+            f,
+            dict(
+                type="user",
+                sessionId=sid,
+                message=dict(
+                    role="user",
+                    content="<bash-stdout></bash-stdout><bash-stderr></bash-stderr>",
+                ),
+            ),
+        )
+    cc_items = read("Claude Code")["items"]
+    assert cc_items[-2] == {"id": cc_items[-2]["id"], "role": "shell", "text": "! 1072 review"}
+    assert cc_items[-1] == {"id": cc_items[-1]["id"], "role": "shell", "text": "command not found: 1072"}
+
+    # Codex userShell (both SQLite index and JSONL fallback) is visible while agent commands stay hidden
+    shell_sid = str(uuid.uuid4())
+    shell_path = sessions / (shell_sid + ".jsonl")
+    with shell_path.open("w") as f:
+        write(
+            f,
+            dict(
+                type="event_msg",
+                payload=dict(
+                    type="item_completed",
+                    item=dict(
+                        type="CommandExecution",
+                        source="unified_exec_startup",
+                        command=["/bin/zsh", "-lc", "ls"],
+                        aggregated_output="hidden\n",
+                        exit_code=0,
+                    ),
+                ),
+            ),
+        )
+        write(
+            f,
+            dict(
+                type="event_msg",
+                payload=dict(
+                    type="item_completed",
+                    item=dict(
+                        type="CommandExecution",
+                        source="user_shell",
+                        command=["/bin/zsh", "-lc", "1072 !320有review评论"],
+                        parsed_cmd=[dict(type="unknown", cmd="1072 !320有review评论")],
+                        aggregated_output="zsh:1: command not found: 1072\n",
+                        exit_code=127,
+                    ),
+                ),
+            ),
+        )
+    h.proc = lambda q: (123, tmp, {lock / (shell_sid + ".lock")}, None)
+    with sqlite3.connect(root / "state_5.sqlite") as db:
+        db.execute("insert into threads values(?,?,?,0,'cli',9)", (shell_sid, tmp, str(shell_path)))
+    shell_jsonl = read("Codex")["items"]
+    assert len(shell_jsonl) == 1
+    assert shell_jsonl[0]["role"] == "shell"
+    assert "! 1072 !320有review评论" in shell_jsonl[0]["text"]
+    assert "退出码 127" in shell_jsonl[0]["text"]
+    assert "command not found: 1072" in shell_jsonl[0]["text"]
+    with sqlite3.connect(root / "thread_history_1.sqlite") as index:
+        index.execute(
+            "insert into thread_history_projection_state values(?,?)",
+            (shell_sid, shell_path.stat().st_size),
+        )
+        index.execute(
+            "insert into thread_items values(?,1,'commandExecution',?,NULL,NULL)",
+            (
+                shell_sid,
+                json.dumps(
+                    dict(
+                        type="commandExecution",
+                        source="unifiedExecStartup",
+                        command="/bin/zsh -lc 'ls'",
+                        aggregatedOutput="hidden\n",
+                        exitCode=0,
+                    )
+                ),
+            ),
+        )
+        index.execute(
+            "insert into thread_items values(?,2,'commandExecution',?,NULL,NULL)",
+            (
+                shell_sid,
+                json.dumps(
+                    dict(
+                        type="commandExecution",
+                        source="userShell",
+                        command="/bin/zsh -lc '1072 !320有review评论'",
+                        commandActions=[dict(type="unknown", command="1072 !320有review评论")],
+                        aggregatedOutput="zsh:1: command not found: 1072\n",
+                        exitCode=127,
+                    )
+                ),
+            ),
+        )
+    shell_idx = read("Codex")["items"]
+    assert len(shell_idx) == 1
+    assert shell_idx[0]["role"] == "shell"
+    assert "退出码 127" in shell_idx[0]["text"]
+    assert "command not found: 1072" in shell_idx[0]["text"]
     agy = h.home / ".gemini/antigravity-cli"
     (agy / "conversations").mkdir(parents=True)
     h.proc = lambda q: (123, tmp, {agy / "presence" / (sid + ".lock")}, None)

@@ -34,6 +34,7 @@ export function createComposer({
 
   function updateForm() {
     const v = getActive()
+    const row = getCurrent()
     const reading = isReading()
     draft.style.height = 'auto'
     draft.style.height = (draft.scrollHeight || 32) + 'px'
@@ -42,6 +43,19 @@ export function createComposer({
     activity()
     $('#send').ariaLabel = $('#send').title = caption
     $('#add').disabled = !!(v?.busy || v?.preparing)
+    const hint = $('#hint')
+    if (hint && row) {
+      const bang = !v?.blocked && draft.value.startsWith('!')
+      hint.classList.toggle('warn', bang)
+      if (bang) {
+        hint.textContent = '! 开头将作为本地终端命令执行（不发给模型）'
+      } else {
+        const provider = providerByApp(row.app)
+        hint.textContent = v?.working
+          ? provider?.workingHint || 'Enter 排队 · ⌘ / Ctrl + Enter 插队'
+          : 'Enter 发送 · Shift + Enter 换行'
+      }
+    }
     $('#previews').replaceChildren(
       ...(v?.images || []).map((src, i) => {
         const b = el('button')
